@@ -226,10 +226,12 @@ def build_studio_app(
         return sorted(p.name for p in layout.projects.glob("*.json"))
 
     def _header_md() -> str:
+        cnt = len(preset_manager.list_presets())
         return (
             "## 🎙️ Irodori-TTS Colab Studio\n"
             f"**環境**: {engine.gpu.summary_text} ｜ **モデル**: `{engine.profile.label}` "
-            f"(`{engine.profile.model_precision}`) ｜ **Drive保存先**: `{layout.root}`"
+            f"(`{engine.profile.model_precision}`) ｜ **登録プリセット**: {cnt}名 "
+            f"（`{layout.presets}`）"
         )
 
     blocks_kwargs: dict[str, Any] = {"title": "Irodori-TTS Colab Studio"}
@@ -246,12 +248,15 @@ def build_studio_app(
             with gr.Tab("🎙️ ワンショット音声作成"):
                 with gr.Row():
                     with gr.Column(scale=6):
-                        os_preset = gr.Dropdown(
-                            label="プリセット音声（キャラクター切替）",
-                            choices=_preset_choices(),
-                            value=_default_preset_id(),
-                            interactive=True,
-                        )
+                        with gr.Row():
+                            os_preset = gr.Dropdown(
+                                label="プリセット音声（キャラクター切替）",
+                                choices=_preset_choices(),
+                                value=_default_preset_id(),
+                                interactive=True,
+                                scale=5,
+                            )
+                            os_reload_presets_btn = gr.Button("🔄 Drive再読込", scale=1)
                         os_preview_audio = gr.Audio(
                             label="選択中キャラの参照サンプル試聴",
                             value=(
@@ -924,6 +929,36 @@ def build_studio_app(
                     _load_preset_fields,
                     inputs=[pm_select],
                     outputs=[pm_preview, pm_normal_cap, pm_moan_cap, pm_seed],
+                )
+
+                def _on_reload_presets():
+                    preset_manager.reload()
+                    choices = _preset_choices()
+                    first_id = choices[0][1] if choices else None
+                    preview_clip = (
+                        str(preset_manager.get_preview_clip(first_id))
+                        if first_id and preset_manager.get_preview_clip(first_id)
+                        else None
+                    )
+                    return (
+                        _header_md(),
+                        gr.update(choices=choices, value=first_id),
+                        preview_clip,
+                        gr.update(choices=choices, value=first_id),
+                        gr.update(choices=choices, value=first_id),
+                        gr.update(choices=choices, value=first_id),
+                    )
+
+                os_reload_presets_btn.click(
+                    _on_reload_presets,
+                    outputs=[
+                        header_md,
+                        os_preset,
+                        os_preview_audio,
+                        nb_default_speaker,
+                        nb_narrator_speaker,
+                        pm_select,
+                    ],
                 )
 
     return demo

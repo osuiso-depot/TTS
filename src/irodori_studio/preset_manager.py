@@ -83,22 +83,26 @@ class PresetManager:
         self.presets_dir = Path(presets_dir)
         self.presets_dir.mkdir(parents=True, exist_ok=True)
         self._presets: dict[str, VoicePreset] = {}
+        self._preset_dirs: dict[str, Path] = {}
         self.reload()
 
     def reload(self) -> list[VoicePreset]:
-        """Scan presets_dir/*/preset.json and refresh internal registry."""
+        """Scan presets_dir/**/preset.json (tolerant of nested Drive uploads) and refresh registry."""
         found: dict[str, VoicePreset] = {}
+        found_dirs: dict[str, Path] = {}
         if self.presets_dir.is_dir():
-            for child in sorted(self.presets_dir.iterdir()):
-                if not child.is_dir():
-                    continue
-                meta_path = child / "preset.json"
+            for meta_path in sorted(self.presets_dir.rglob("preset.json")):
                 if not meta_path.is_file():
                     continue
-                raw = json.loads(meta_path.read_text(encoding="utf-8"))
-                preset = VoicePreset.from_dict(raw)
+                try:
+                    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                    preset = VoicePreset.from_dict(raw)
+                except (OSError, json.JSONDecodeError, KeyError, TypeError):
+                    continue
                 found[preset.preset_id] = preset
+                found_dirs[preset.preset_id] = meta_path.parent
         self._presets = found
+        self._preset_dirs = found_dirs
         return self.list_presets()
 
     def list_presets(self) -> list[VoicePreset]:
@@ -133,7 +137,7 @@ class PresetManager:
         return None
 
     def preset_dir(self, preset_id: str) -> Path:
-        return self.presets_dir / preset_id
+        return self._preset_dirs.get(preset_id, self.presets_dir / preset_id)
 
     def get_clip_paths(self, preset_id: str) -> list[Path]:
         preset = self.get_preset(preset_id)
@@ -304,4 +308,5 @@ class PresetManager:
             encoding="utf-8",
         )
         self._presets[preset_id] = preset
+        self._preset_dirs[preset_id] = pdir
         return preset

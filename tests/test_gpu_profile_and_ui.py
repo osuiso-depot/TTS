@@ -55,7 +55,25 @@ def test_gradio_ui_builds_cleanly(tmp_path: Path) -> None:
         tmp_path / "IrodoriTTS",
         template_dir=REPO_ROOT / "config_templates",
     )
+    # Also verify nested preset folder (e.g. accidental presets/presets/<id>/preset.json) is discovered
+    nested = layout.presets / "presets" / "nested_char"
+    nested.mkdir(parents=True)
+    (nested / "preset.json").write_text(
+        json.dumps(
+            {
+                "preset_id": "nested_char",
+                "display_name": "[Nested] テスト",
+                "game_title": "Nested",
+                "speaker_name": "テスト",
+                "clips": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     pm = PresetManager(layout.presets)
+    assert len(pm.list_presets()) == 1
+    assert pm.preset_dir("nested_char") == nested
     engine = MockTTSEngine(profile_choice="auto")
     app = build_studio_app(layout=layout, engine=engine, preset_manager=pm)
     assert app is not None
