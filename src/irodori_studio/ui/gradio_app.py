@@ -964,6 +964,30 @@ def build_studio_app(
     return demo
 
 
+def build_allowed_paths(layout: DriveLayout, raw_drive_root: str | Path | None = None) -> list[str]:
+    """Return deduplicated allowed_paths for Gradio launch() so Google Drive files can be served."""
+    candidates: list[Path] = [
+        layout.root,
+        layout.presets,
+        layout.outputs,
+        layout.projects,
+    ]
+    if raw_drive_root is not None:
+        raw_p = Path(raw_drive_root).expanduser()
+        candidates.append(raw_p)
+        candidates.append(raw_p / "presets")
+        candidates.append(raw_p / "outputs")
+
+    seen: set[str] = set()
+    allowed: list[str] = []
+    for path in candidates:
+        for variant in (str(path), str(path.resolve())):
+            if variant not in seen:
+                seen.add(variant)
+                allowed.append(variant)
+    return allowed
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Launch Irodori-TTS Colab Studio Gradio UI.")
     parser.add_argument("--drive-root", default=os.environ.get("IRODORI_DRIVE_ROOT", str(DEFAULT_DRIVE_ROOT)))
@@ -1000,11 +1024,14 @@ def main(argv: list[str] | None = None) -> None:
         print("=" * 64, flush=True)
 
     app = build_studio_app(layout=layout, engine=engine, preset_manager=preset_manager)
+    allowed_paths = build_allowed_paths(layout, raw_drive_root=args.drive_root)
     launch_kwargs: dict[str, Any] = {
         "server_name": args.server_name,
         "server_port": args.server_port,
         "share": args.share,
         "auth": auth,
+        "allowed_paths": allowed_paths,
+        "show_error": True,
     }
     if "css" in inspect.signature(app.launch).parameters:
         launch_kwargs["css"] = CUSTOM_CSS

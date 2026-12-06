@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
 from pathlib import Path
 
+import numpy as np
+from gradio_client import Client
+
+from irodori_studio.audio_io import DEFAULT_SAMPLE_RATE, write_wav_float32
 from irodori_studio.drive_storage import ensure_layout
 from irodori_studio.gpu_profile import GPUInfo, resolve_profile_choice, select_recommended_profile
 from irodori_studio.preset_manager import PresetManager
 from irodori_studio.tts_engine import MockTTSEngine
-from irodori_studio.ui.gradio_app import build_studio_app
+from irodori_studio.ui.gradio_app import build_allowed_paths, build_studio_app
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -77,6 +84,65 @@ def test_gradio_ui_builds_cleanly(tmp_path: Path) -> None:
     engine = MockTTSEngine(profile_choice="auto")
     app = build_studio_app(layout=layout, engine=engine, preset_manager=pm)
     assert app is not None
+
+
+def test_gradio_external_drive_preset_switch_and_oneshot() -> None:
+    """Regression test: preset switching & oneshot synthesis must succeed when drive_root != cwd and outside TEMP."""
+    # Place drive_root inside repo workspace (outside TEMP) while chdir into a temp cwd
+    drive_base = REPO_ROOT / ".pytest_cache" / "ext_drive_regression"
+    if drive_base.exists():
+        shutil.rmtree(drive_base, ignore_errors=True)
+    orig_cwd = os.getcwd()
+    fake_cwd = tempfile.mkdtemp(prefix="fake_colab_cwd_")
+    try:
+        layout = ensure_layout(drive_base, template_dir=REPO_ROOT / "config_templates")
+        sample_wav = drive_base / "_seed.wav"
+        t = np.linspace(0, 0.5, DEFAULT_SAMPLE_RATE // 2, endpoint=False, dtype=np.float32)
+        write_wav_float32(sample_wav, 0.15 * np.sin(2 * np.pi * 440.0 * t), DEFAULT_SAMPLE_RATE)
+
+        pm = PresetManager(layout.presets)
+        p1 = pm.create_custom_preset(speaker_name="キャラA", game_title="Game1", audio_files=[sample_wav])
+        p2 = pm.create_custom_preset(speaker_name="キャラB", game_title="Game1", audio_files=[sample_wav])
+        eng = MockTTSEngine(profile_choice="auto")
+
+        os.chdir(fake_cwd)
+        app = build_studio_app(layout=layout, engine=eng, preset_manager=pm)
+        _, url, _ = app.launch(
+            prevent_thread_lock=True,
+            quiet=True,
+            allowed_paths=build_allowed_paths(layout, raw_drive_root=drive_base),
+            show_error=True,
+        )
+        try:
+            client = Client(url, verbose=False)
+            switched = client.predict(p2.preset_id, api_name="/_on_os_preset_change")
+            assert switched and Path(switched).is_file()
+
+            out_audio, out_dl, out_info = client.predict(
+                "テストのセリフだよ",
+                p1.preset_id,
+                "通常",
+                "wav",
+                True,
+                42,
+                0.85,
+                1.0,
+                0,
+                3.0,
+                3.0,
+                5.0,
+                "",
+                api_name="/_on_os_generate",
+            )
+            assert out_audio and Path(out_audio).is_file()
+            assert out_dl and Path(out_dl).is_file()
+            assert "生成完了" in out_info
+        finally:
+            app.close()
+    finally:
+        os.chdir(orig_cwd)
+        shutil.rmtree(fake_cwd, ignore_errors=True)
+        shutil.rmtree(drive_base, ignore_errors=True)
 
 
 def test_colab_notebook_json_and_python_syntax() -> None:
