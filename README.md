@@ -1,6 +1,6 @@
 # 🎙️ Irodori-TTS Colab Studio
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/YOUR_GITHUB_USER/Irodori-TTS-Colab-Studio/blob/main/colab/Irodori_TTS_Colab_Studio.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/osuiso-depot/TTS/blob/main/colab/Irodori_TTS_Colab_Studio.ipynb)
 
 **[Aratako/Irodori-TTS](https://github.com/Aratako/Irodori-TTS)**（v4-Large / v4.1-Small / v4.1-Small-MF）を **Google Colab GPU + 5TB Google Drive永続ストレージ + 低認知負荷Gradio UI + ローカルAntigravityエージェント（担当Muse）** で運用するためのスタジオツールキットです。
 
@@ -63,7 +63,7 @@ python scripts/build_galgame_presets.py
 ### 3. Public GitHub リポジトリへプッシュ（任意・ワンクリック起動用）
 本リポジトリには音声ファイル・R18辞書本体・認証情報は一切含まれません（`.gitignore` 厳格除外済み）。
 1. GitHub で Public リポジトリを作成してプッシュします。
-2. `README.md` のバッジURLと `colab/Irodori_TTS_Colab_Studio.ipynb` の `STUDIO_REPO_URL` にある `YOUR_GITHUB_USER/Irodori-TTS-Colab-Studio` をご自身のリポジトリ名へ書き換えます。
+2. `README.md` のバッジURLと `colab/Irodori_TTS_Colab_Studio.ipynb` の `STUDIO_REPO_URL`（現在は `osuiso-depot/TTS` に設定済み）がご自身のリポジトリを指していることを確認します。
    （※ GitHubを使わずに試したい場合は、本コードフォルダを `/MyDrive/IrodoriTTS/studio_code` へ配置してノートブックを実行すれば自動でDriveから読み込みます）
 
 ### 4. Colab でワンクリック起動
