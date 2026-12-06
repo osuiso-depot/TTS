@@ -1,0 +1,43 @@
+# キャプション文面テンプレート（note 第5.5節準拠）
+# キャラクターごとの preset.json に個別設定できます。
+
+default_normal_caption: "若い女性の声。落ち着いた自然なトーンで、近い距離感で話す。"
+
+moaning_caption_templates:
+  common: "若い女性の声。息を乱し、熱っぽく潤んだ響きで、快感に声を震わせながら喘ぐように話す。"
+  husky: "若い女性の声。中くらいからやや低め。掠れた息づかいが混じり、震える声で、抑えきれない喘ぎを漏らすように話す。"
+  whisper: "若い女性の声。耳元で囁くような吐息混じりの近い距離感で、甘く艶っぽく話す。"
+  intense: "若い女性の声。呼吸が荒く切迫した吐息を漏らしながら、声を上ずらせて強く喘ぐように話す。"
+
+oneshot_style_presets:
+  通常:
+    mode: "normal"
+    prefix_emoji: ""
+    suffix_emoji: ""
+    caption_override: ""
+  喘ぎ（パターンC）:
+    mode: "moaning"
+    prefix_emoji: "🥵"
+    suffix_emoji: "🥵"
+    caption_override: ""
+  囁き（耳元）:
+    mode: "normal"
+    prefix_emoji: "👂"
+    suffix_emoji: ""
+    caption_override: "若い女性の声。耳元でささやくような、近い距離感の吐息混じりの声で話す。"
+  吐息・脱力:
+    mode: "normal"
+    prefix_emoji: "😮‍💨"
+    suffix_emoji: ""
+    caption_override: "若い女性の声。力を抜いた柔らかい吐息を混ぜて、気だるげに話す。"
+  くすくす笑い:
+    mode: "normal"
+    prefix_emoji: "🤭"
+    suffix_emoji: ""
+    caption_override: "若い女性の声。楽しそうに笑いをこらえながら、親しげに話す。"
+  キス・湿り気:
+    mode: "moaning"
+    prefix_emoji: "👅"
+    suffix_emoji: "💋"
+    caption_override: ""
+

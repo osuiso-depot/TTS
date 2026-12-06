@@ -1,0 +1,43 @@
+# Python / Build / Env
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Local private data, datasets, and Drive staging folder (NEVER commit to Public GitHub)
+drive_upload/
+local_config/
+local_projects/
+outputs/
+work/
+tmp/
+.env
+.env.*
+
+# Audio assets, model weights, precomputed latents, archives
+*.wav
+*.ogg
+*.opus
+*.mp3
+*.flac
+*.m4a
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+*.zip
+
+# Notebook checkpoints & IDE files
+.ipynb_checkpoints/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+

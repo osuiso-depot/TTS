@@ -1,0 +1,371 @@
+"""Orchestrator for one-shot synthesis and idempotent novel/script batch synthesis."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from .audio_io import (
+    AudioFormat,
+    ChunkAudioRecord,
+    compute_pcm_sha256,
+    concat_audio_with_gaps,
+    convert_audio,
+    get_audio_duration,
+    package_batch_zip,
+)
+from .drive_storage import (
+    DriveLayout,
+    UserDictionaries,
+    compute_chunk_cache_key,
+    get_batch_project_dir,
+)
+from .preset_manager import PresetManager, VoicePreset
+from .script_spec.schema import ScriptJob
+from .script_spec.transforms import apply_moaning_pattern_c, apply_provisional_transforms
+from .script_spec.verifier import (
+    ContentVerificationReport,
+    run_content_verification,
+    run_structural_verification,
+)
+from .tts_engine import BaseTTSEngine, SynthesizeParams
+
+
+@dataclass
+class OneShotResult:
+    """Result returned by run_oneshot."""
+
+    audio_path: Path
+    wav_path: Path
+    synthesis_text: str
+    effective_caption: str
+    duration_sec: float
+    used_seed: int
+    elapsed_sec: float
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BatchRunResult:
+    """Result returned by run_script_batch."""
+
+    project_dir: Path
+    merged_audio_path: Path
+    merged_wav_path: Path
+    zip_path: Path
+    records: list[ChunkAudioRecord]
+    reused_count: int
+    generated_count: int
+    total_duration_sec: float
+    elapsed_sec: float
+    structural_report_md: str
+
+
+def _resolve_preset_reference(
+    preset: VoicePreset | None,
+    preset_manager: PresetManager,
+    engine: BaseTTSEngine,
+) -> tuple[Path | None, list[Path] | None, str]:
+    """Return (ref_latent, ref_wavs, fingerprint) for a preset, caching DACVAE latent on Drive."""
+    if preset is None:
+        return None, None, "no_ref"
+    fingerprint = preset_manager.compute_clips_fingerprint(preset.preset_id)
+    try:
+        latent = preset_manager.ensure_latent(preset.preset_id, engine)
+        return latent, None, fingerprint
+    except Exception:
+        clips = preset_manager.get_clip_paths(preset.preset_id)
+        return None, clips or None, fingerprint
+
+
+def run_oneshot(
+    *,
+    text: str,
+    preset_id: str | None,
+    style_name: str,
+    export_format: AudioFormat,
+    engine: BaseTTSEngine,
+    preset_manager: PresetManager,
+    layout: DriveLayout,
+    dicts: UserDictionaries,
+    apply_note_transforms: bool = True,
+    seed: int = 42,
+    truncation_factor: float | None = 0.85,
+    duration_scale: float = 1.0,
+    num_steps: int | None = None,
+    cfg_scale_text: float = 3.0,
+    cfg_scale_caption: float = 3.0,
+    cfg_scale_speaker: float = 5.0,
+    caption_override: str = "",
+) -> OneShotResult:
+    """Synthesize a single utterance with optional style preset and note-spec text normalization."""
+    raw_text = text.strip()
+    if not raw_text:
+        raise ValueError("読み上げるテキストを入力してください。")
+
+    preset = preset_manager.resolve_speaker(preset_id) if preset_id else None
+    style_presets = dicts.caption_presets.get("oneshot_style_presets", {})
+    style_cfg = style_presets.get(style_name, {}) if isinstance(style_presets, dict) else {}
+
+    warnings: list[str] = []
+    synth_text = raw_text
+    if apply_note_transforms:
+        prov = apply_provisional_transforms(
+            raw_text,
+            is_sfx_span=False,
+            replacement_table=dicts.replacement_table,
+            ignore_symbols=dicts.ignore_symbols,
+            max_chunk_len=240,
+        )
+        synth_text = "".join(prov.chunks) or raw_text
+        if prov.unregistered_censored:
+            warnings.append(
+                f"未登録の伏せ字が残っています: {', '.join(prov.unregistered_censored)}"
+            )
+
+    mode = str(style_cfg.get("mode", "normal"))
+    prefix_emoji = str(style_cfg.get("prefix_emoji", ""))
+    suffix_emoji = str(style_cfg.get("suffix_emoji", ""))
+
+    if style_name.startswith("喘ぎ"):
+        synth_text = apply_moaning_pattern_c(synth_text)
+    else:
+        if prefix_emoji and not synth_text.startswith(prefix_emoji):
+            synth_text = f"{prefix_emoji}{synth_text}"
+        if suffix_emoji and not synth_text.endswith(suffix_emoji):
+            synth_text = f"{synth_text}{suffix_emoji}"
+
+    if caption_override.strip():
+        effective_caption = caption_override.strip()
+    elif str(style_cfg.get("caption_override", "")).strip():
+        effective_caption = str(style_cfg["caption_override"]).strip()
+    elif preset is not None:
+        effective_caption = preset.moaning_caption if mode == "moaning" else preset.normal_caption
+    else:
+        effective_caption = str(
+            dicts.caption_presets.get("default_normal_caption", "")
+        )
+
+    ref_latent, ref_wavs, _ = _resolve_preset_reference(preset, preset_manager, engine)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    tag = preset.preset_id if preset else "noref"
+    out_wav = layout.oneshot_outputs / f"{ts}_{tag}_s{int(seed)}.wav"
+
+    synth_out = engine.synthesize(
+        SynthesizeParams(
+            text=synth_text,
+            caption=effective_caption,
+            ref_latent=ref_latent,
+            ref_wavs=ref_wavs,
+            no_ref=(ref_latent is None and not ref_wavs),
+            seed=int(seed),
+            truncation_factor=truncation_factor,
+            num_steps=num_steps if (num_steps and num_steps > 0) else None,
+            duration_scale=duration_scale,
+            cfg_scale_text=cfg_scale_text,
+            cfg_scale_caption=cfg_scale_caption,
+            cfg_scale_speaker=cfg_scale_speaker,
+        ),
+        out_wav,
+    )
+
+    final_audio = convert_audio(synth_out.wav_path, export_format)
+    return OneShotResult(
+        audio_path=final_audio,
+        wav_path=synth_out.wav_path,
+        synthesis_text=synth_text,
+        effective_caption=effective_caption,
+        duration_sec=synth_out.duration_sec,
+        used_seed=synth_out.used_seed,
+        elapsed_sec=synth_out.elapsed_sec,
+        warnings=warnings,
+    )
+
+
+def run_script_batch(
+    *,
+    job: ScriptJob,
+    export_format: AudioFormat,
+    engine: BaseTTSEngine,
+    preset_manager: PresetManager,
+    layout: DriveLayout,
+    force_regenerate_chunks: set[int] | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+) -> BatchRunResult:
+    """Idempotent chunk-by-chunk novel batch generation with Drive caching, gap merge, and ZIP export."""
+    if not job.chunks:
+        raise ValueError("生成対象のチャンクが0件です。先に台本を抽出または読み込んでください。")
+
+    structural = run_structural_verification(job)
+    if not structural.passed and job.mode == "r18_strict":
+        raise ValueError(
+            "R18厳格モードの構造照合に失敗しました。エラーを解消してから生成してください:\n"
+            + "\n".join(structural.errors)
+        )
+
+    t0 = time.perf_counter()
+    project_dir = get_batch_project_dir(layout, job.project_name)
+    chunks_dir = project_dir / "chunks"
+    job.save_json(project_dir / "script_job.json")
+
+    force_set = force_regenerate_chunks or set()
+    records: list[ChunkAudioRecord] = []
+    reused_count = 0
+    generated_count = 0
+    total = len(job.chunks)
+
+    # Cache speaker -> (preset, latent, wavs, fp) during this batch
+    ref_cache: dict[str, tuple[Path | None, list[Path] | None, str]] = {}
+
+    for i, chunk in enumerate(job.chunks, start=1):
+        effective_caption, seed = job.resolve_chunk_condition(chunk)
+        spec = job.speakers.get(chunk.speaker)
+        if chunk.speaker not in ref_cache:
+            preset = preset_manager.resolve_speaker(chunk.speaker)
+            if preset is None and spec and spec.preset_id:
+                preset = preset_manager.resolve_speaker(spec.preset_id)
+            ref_cache[chunk.speaker] = _resolve_preset_reference(preset, preset_manager, engine)
+
+        ref_latent, ref_wavs, ref_fp = ref_cache[chunk.speaker]
+        cache_key = compute_chunk_cache_key(
+            speaker=chunk.speaker,
+            text=chunk.text,
+            caption=effective_caption,
+            seed=seed,
+            truncation_factor=job.truncation_factor,
+            checkpoint=engine.checkpoint_id,
+            ref_fingerprint=ref_fp,
+        )
+        wav_path = chunks_dir / f"{chunk.chunk_index:04d}_{cache_key}.wav"
+
+        if chunk.chunk_index in force_set and wav_path.exists():
+            wav_path.unlink()
+
+        if wav_path.is_file():
+            reused_count += 1
+            if progress_cb:
+                progress_cb(i, total, f"[{i}/{total}] キャッシュ再利用: {chunk.speaker}")
+        else:
+            if progress_cb:
+                progress_cb(i, total, f"[{i}/{total}] 生成中: {chunk.speaker} | {chunk.text[:24]}")
+            engine.synthesize(
+                SynthesizeParams(
+                    text=chunk.text,
+                    caption=effective_caption,
+                    ref_latent=ref_latent,
+                    ref_wavs=ref_wavs,
+                    no_ref=(ref_latent is None and not ref_wavs),
+                    seed=seed,
+                    truncation_factor=job.truncation_factor,
+                ),
+                wav_path,
+            )
+            generated_count += 1
+
+        dur = get_audio_duration(wav_path)
+        pcm_hash = compute_pcm_sha256(wav_path)
+        records.append(
+            ChunkAudioRecord(
+                chunk_index=chunk.chunk_index,
+                span_id=chunk.span_id,
+                speaker=chunk.speaker,
+                kind=chunk.kind,
+                is_moaning=chunk.is_moaning,
+                display_text=chunk.display_text,
+                synthesis_text=chunk.text,
+                effective_caption=effective_caption,
+                seed=seed,
+                gap_after=chunk.gap_after,
+                wav_path=wav_path,
+                duration_sec=dur,
+                pcm_sha256=pcm_hash,
+            )
+        )
+
+    merged_wav = project_dir / f"{job.project_name}_merged.wav"
+    _, total_dur = concat_audio_with_gaps(
+        [(r.wav_path, r.gap_after) for r in records],
+        merged_wav,
+    )
+    merged_audio = convert_audio(merged_wav, export_format)
+
+    zip_path = package_batch_zip(
+        project_name=job.project_name,
+        records=records,
+        merged_audio_path=merged_audio,
+        output_zip_path=project_dir / f"{job.project_name}_assets_{export_format}.zip",
+        export_format=export_format,
+        extra_metadata={
+            "checkpoint": engine.checkpoint_id,
+            "mode": job.mode,
+            "truncation_factor": job.truncation_factor,
+            "reused_chunks": reused_count,
+            "generated_chunks": generated_count,
+        },
+    )
+
+    # Save batch summary manifest for later inspection/resume
+    (project_dir / "last_run.json").write_text(
+        json.dumps(
+            {
+                "project_name": job.project_name,
+                "checkpoint": engine.checkpoint_id,
+                "merged_audio": str(merged_audio),
+                "zip_path": str(zip_path),
+                "reused_count": reused_count,
+                "generated_count": generated_count,
+                "total_duration_sec": round(total_dur, 3),
+                "records": [
+                    {
+                        "chunk_index": r.chunk_index,
+                        "span_id": r.span_id,
+                        "speaker": r.speaker,
+                        "kind": r.kind,
+                        "is_moaning": r.is_moaning,
+                        "synthesis_text": r.synthesis_text,
+                        "wav_path": str(r.wav_path),
+                        "pcm_sha256": r.pcm_sha256,
+                    }
+                    for r in records
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    return BatchRunResult(
+        project_dir=project_dir,
+        merged_audio_path=merged_audio,
+        merged_wav_path=merged_wav,
+        zip_path=zip_path,
+        records=records,
+        reused_count=reused_count,
+        generated_count=generated_count,
+        total_duration_sec=total_dur,
+        elapsed_sec=time.perf_counter() - t0,
+        structural_report_md=structural.to_markdown(),
+    )
+
+
+def verify_batch_contents(
+    *,
+    job: ScriptJob,
+    records: list[ChunkAudioRecord],
+    engine: BaseTTSEngine,
+    preset_manager: PresetManager,
+    extra_chunk_indices: list[int] | None = None,
+) -> ContentVerificationReport:
+    """Wrapper invoking Section 8 structural + independent sample content verification."""
+    return run_content_verification(
+        job,
+        records,
+        engine=engine,
+        preset_manager=preset_manager,
+        extra_chunk_indices=extra_chunk_indices,
+    )
