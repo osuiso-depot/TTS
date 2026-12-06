@@ -84,18 +84,38 @@ def ensure_layout(
 
 
 def configure_environment_caches(layout: DriveLayout) -> dict[str, str]:
-    """Point Hugging Face, PyTorch, and uv caches to persistent Google Drive storage."""
-    env_updates = {
-        "HF_HOME": str(layout.hf_cache),
-        "HUGGINGFACE_HUB_CACHE": str(layout.hf_cache / "hub"),
-        "TORCH_HOME": str(layout.hf_cache / "torch"),
-        "UV_CACHE_DIR": str(layout.env_cache / "uv_cache"),
-        "PIP_CACHE_DIR": str(layout.env_cache / "pip_cache"),
-    }
-    for key, val in env_updates.items():
+    """Configure Hugging Face, PyTorch, and uv caches safely.
+
+    Google Drive on Colab is a FUSE mount that does not fully support POSIX symlinks or file locks
+    required by `uv` and `huggingface_hub`. When running under `/content/drive`, keep live cache
+    directories on Colab's local ext4 SSD (`/content/.cache` / `/tmp`) while Drive stores tar
+    snapshots, presets, configs, and outputs.
+    """
+    is_colab_drive = str(layout.root).replace("\\", "/").startswith("/content/drive")
+    if is_colab_drive:
+        defaults = {
+            "HF_HOME": "/content/.cache/huggingface",
+            "HUGGINGFACE_HUB_CACHE": "/content/.cache/huggingface/hub",
+            "TORCH_HOME": "/content/.cache/torch",
+            "UV_CACHE_DIR": "/tmp/uv_cache",
+            "PIP_CACHE_DIR": "/tmp/pip_cache",
+        }
+    else:
+        defaults = {
+            "HF_HOME": str(layout.hf_cache),
+            "HUGGINGFACE_HUB_CACHE": str(layout.hf_cache / "hub"),
+            "TORCH_HOME": str(layout.hf_cache / "torch"),
+            "UV_CACHE_DIR": str(layout.env_cache / "uv_cache"),
+            "PIP_CACHE_DIR": str(layout.env_cache / "pip_cache"),
+        }
+
+    resolved: dict[str, str] = {}
+    for key, fallback in defaults.items():
+        val = os.environ.get(key) or fallback
         Path(val).mkdir(parents=True, exist_ok=True)
         os.environ[key] = val
-    return env_updates
+        resolved[key] = val
+    return resolved
 
 
 @dataclass
