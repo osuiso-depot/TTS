@@ -119,6 +119,16 @@ AUTO_CURATE_4: tuple[AutoCurateSpec, ...] = (
         "きらら",
         ("kirara", "木下きらら"),
     ),
+    AutoCurateSpec(
+        "shuffle2_citrine",
+        "Navel_SHUFFLE! Episode 2 ~Kami ni mo Akuma ni mo Nerawareteiru Otoko~",
+        "シトリン",
+        "SHUFFLE!2",
+        "シトリン",
+        ("citrine", "妹・後輩"),
+        normal_caption="若い女性の声。少しさっぱりした元気な後輩・妹トーンで、親しみやすくテンポよく話す。",
+        moaning_caption="若い女性の声。後輩・妹らしい少し背伸びした可愛らしい響きで、息を乱して熱っぽく喘ぐように話す。",
+    ),
 )
 
 _NOISY_TEXT_RE = re.compile(r"[♡♥♪★☆ぁ-ぉ]{3,}|[！!]{2,}|[？?]{2,}|…{3,}|[っッ][！!]|んっ|はぁ|あっ")
@@ -343,7 +353,7 @@ def build_presets(
             f"  [CURATED] {preset.display_name:<22} | {len(rel_clips):2d} clips | {total_sec:5.1f}s -> {spec.preset_id}"
         )
 
-    # 2. Process 4 auto-curated main heroines
+    # 2. Process auto-curated characters (4 main heroines + Citrine)
     for spec in AUTO_CURATE_4:
         src_dir = dataset_root / spec.dataset_folder
         if not src_dir.is_dir():
