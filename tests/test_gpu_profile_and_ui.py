@@ -156,3 +156,30 @@ def test_colab_notebook_json_and_python_syntax() -> None:
         src = "".join(cell["source"])
         compile(src, f"{nb_path.name}#cell{idx}", "exec")
 
+
+def test_colab_notebook_pins_upstream_v4_and_guards_gpu() -> None:
+    """Regression test: notebook must pin Aratako/Irodori-TTS to v4, guard expected GPU, and preserve failure logs."""
+    nb_path = REPO_ROOT / "colab" / "Irodori_TTS_Colab_Studio.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    main_src = "".join(code_cells[0]["source"])
+
+    # Upstream main switched to v5-only (breaking v4/v4.1 checkpoints); must stay pinned to tag v4
+    normalized_src = " ".join(main_src.split())
+    assert 'IRODORI_TTS_REF = "v4"' in normalized_src
+    assert '"--branch", IRODORI_TTS_REF' in normalized_src
+    assert '"tag", IRODORI_TTS_REF' in normalized_src
+
+    # Must allow early abort when Colab assigns an unexpected GPU (e.g. T4 instead of A100)
+    assert "EXPECTED_GPU" in main_src
+    assert "EXPECTED_GPU.upper()" in main_src
+
+    # Must preserve trailing output on command failure so IDE truncation never hides the root cause
+    assert "deque(" in main_src
+    assert "USE_AUTH" in main_src
+    assert "display(Markdown(" in main_src
+
+    # Committed notebook should keep cell outputs clean
+    assert code_cells[0].get("outputs", []) == []
+
+
