@@ -66,6 +66,19 @@ _CHU_REPEAT_RE = re.compile(r"(ちゅ[ッっ]?(?:ちゅ[ッっ]?)+)")
 # Section 3.3 Pattern C clause delimiter runs: … / 。 / ！ / ？ repeated, plus optional trailing 、
 _PATTERN_C_DELIM_RE = re.compile(r"([…。！？]+、?)")
 
+# Hybrid E-pattern (oho-goe) helpers
+_OHO_BEAT_SPLIT_RE = re.compile(r"([\u3000\r\n]+)")
+_OHO_CLAUSE_DELIM_RE = re.compile(r"([、…。！？!?]+)")
+_OHO_EXISTING_EMOJIS = ("💥", "🥵", "💋", "😭", "🥺", "👅", "🌬")
+_OHO_KANJI_RE = re.compile(r"[\u4e00-\u9fff]")
+_OHO_NON_CONTENT_RE = re.compile(r"[、。！？!?…‥ー〜～♥♡❤💕っッ゛゜・\s\u3000]")
+_OHO_VOCAL_CHARS = set(
+    "あいうえおぁぃぅぇぉアイウエオァィゥェォ"
+    "はひふへほハヒフヘホんン"
+    "やゆよゃゅょヤユヨャュョわワ"
+    "がぎぐげごガギグゲゴばびぶべぼバビブベボ"
+)
+
 # Section 6.1 80-char splitting punctuation
 _SPLIT_PUNCT_RE = re.compile(r"([^。！？…、]*[。！？…、]+|[^。！？…、]+)")
 
@@ -341,4 +354,107 @@ def apply_moaning_pattern_c(concatenated_synthesis_text: str) -> str:
     if not result.endswith("🥵"):
         result += "🥵"
     return result
+
+
+def _is_oho_or_moan_clause(clause: str) -> bool:
+    """Return True if a clause is primarily non-verbal oho/moan vocalization without Kanji."""
+    if _OHO_KANJI_RE.search(clause):
+        return False
+    core = _OHO_NON_CONTENT_RE.sub("", clause)
+    if not core:
+        return True
+    return all(ch in _OHO_VOCAL_CHARS for ch in core)
+
+
+def _split_oho_clauses(segment: str) -> list[str]:
+    """Split a beat segment into clauses keeping trailing punctuation attached."""
+    tokens = [t for t in _OHO_CLAUSE_DELIM_RE.split(segment) if t != ""]
+    if not tokens:
+        return []
+    clauses: list[str] = []
+    idx = 0
+    leading = ""
+    if _OHO_CLAUSE_DELIM_RE.fullmatch(tokens[0]):
+        leading = tokens[0]
+        idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if _OHO_CLAUSE_DELIM_RE.fullmatch(tok):
+            if clauses:
+                clauses[-1] += tok
+            else:
+                leading += tok
+            idx += 1
+            continue
+        clause = leading + tok
+        leading = ""
+        if idx + 1 < len(tokens) and _OHO_CLAUSE_DELIM_RE.fullmatch(tokens[idx + 1]):
+            clause += tokens[idx + 1]
+            idx += 2
+        else:
+            idx += 1
+        clauses.append(clause)
+    if leading:
+        clauses.append(leading)
+    return clauses
+
+
+def apply_oho_hybrid_pattern(text: str) -> str:
+    """Apply empirically verified Hybrid E-pattern emoji routing for oho-goe synthesis.
+
+    - Preserves full-width spaces (\\u3000) / newlines as beat pauses.
+    - Non-destructive: any beat segment that already contains expressive emojis
+      (💥/🥵/💋/😭/🥺/👅/🌬) is preserved verbatim.
+    - Pure oho/moan beat segments are framed with 💥🥵 ... 💥🥵.
+    - Segments containing articulated dialogue route 💥🥵 to oho/moan clauses and
+      💋💋 / 😭🥺 to spoken words (where Irodori has richer speech articulation coverage),
+      closing the segment with 💥🥵.
+    """
+    raw = text.strip(" \t")
+    if not raw:
+        return ""
+
+    parts = _OHO_BEAT_SPLIT_RE.split(raw)
+    out: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if _OHO_BEAT_SPLIT_RE.fullmatch(part):
+            out.append(part)
+            continue
+        if any(em in part for em in _OHO_EXISTING_EMOJIS):
+            out.append(part)
+            continue
+
+        clauses = _split_oho_clauses(part)
+        if not clauses:
+            out.append(part)
+            continue
+
+        flags = [_is_oho_or_moan_clause(c) for c in clauses]
+        if all(flags):
+            out.append(f"💥🥵{part}💥🥵")
+            continue
+
+        if len(clauses) == 1:
+            out.append(f"💋💋{clauses[0]}😭🥺💥🥵")
+            continue
+
+        dialogue_indices = [i for i, is_oho in enumerate(flags) if not is_oho]
+        last_dialogue_idx = dialogue_indices[-1]
+        tagged_clauses: list[str] = []
+        for i, (clause, is_oho) in enumerate(zip(clauses, flags, strict=True)):
+            if is_oho:
+                tagged_clauses.append(f"💥🥵{clause}")
+            elif i == last_dialogue_idx and len(dialogue_indices) >= 2:
+                tagged_clauses.append(f"😭🥺{clause}")
+            else:
+                tagged_clauses.append(f"💋💋{clause}")
+        joined = "".join(tagged_clauses)
+        if not joined.endswith("🥵"):
+            joined += "💥🥵"
+        out.append(joined)
+
+    return "".join(out)
+
 

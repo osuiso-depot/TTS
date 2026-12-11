@@ -16,27 +16,58 @@ DEFAULT_TRUNCATION_FACTOR = 0.85
 
 @dataclass
 class SpeakerSpec:
-    """Speaker voice reference and normal/moaning caption specification (Section 0)."""
+    """Speaker voice reference, normal/moaning captions, and optional synthesis params (Section 0)."""
 
     name: str
     preset_id: str | None = None
+    setting_preset_id: str | None = None
     normal_caption: str = "若い女性の声。落ち着いた自然なトーンで、近い距離感で話す。"
     moaning_caption: str = (
         "若い女性の声。息を乱し、熱っぽく潤んだ響きで、快感に声を震わせながら喘ぐように話す。"
     )
     default_seed: int = DEFAULT_SEED
     sfx_seed: int | None = None
+    truncation_factor: float | None = None
+    duration_scale: float = 1.0
+    num_steps: int | None = None
+    cfg_scale_text: float = 3.0
+    cfg_scale_caption: float = 3.0
+    cfg_scale_speaker: float = 5.0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SpeakerSpec:
+        raw_steps = data.get("num_steps")
+        steps = int(raw_steps) if (raw_steps is not None and int(raw_steps) > 0) else None
+        raw_trunc = data.get("truncation_factor")
         return cls(
             name=str(data["name"]),
             preset_id=data.get("preset_id"),
+            setting_preset_id=data.get("setting_preset_id"),
             normal_caption=str(data.get("normal_caption", cls.normal_caption)),
             moaning_caption=str(data.get("moaning_caption", cls.moaning_caption)),
             default_seed=int(data.get("default_seed", DEFAULT_SEED)),
             sfx_seed=int(data["sfx_seed"]) if data.get("sfx_seed") is not None else None,
+            truncation_factor=float(raw_trunc) if raw_trunc is not None else None,
+            duration_scale=float(data.get("duration_scale", 1.0)),
+            num_steps=steps,
+            cfg_scale_text=float(data.get("cfg_scale_text", 3.0)),
+            cfg_scale_caption=float(data.get("cfg_scale_caption", 3.0)),
+            cfg_scale_speaker=float(data.get("cfg_scale_speaker", 5.0)),
         )
+
+
+@dataclass(frozen=True)
+class ResolvedChunkSynthOptions:
+    """Effective synthesis parameters for a single batch chunk."""
+
+    caption: str
+    seed: int
+    truncation_factor: float | None
+    duration_scale: float = 1.0
+    num_steps: int | None = None
+    cfg_scale_text: float = 3.0
+    cfg_scale_caption: float = 3.0
+    cfg_scale_speaker: float = 5.0
 
 
 @dataclass
@@ -132,17 +163,54 @@ class ScriptJob:
 
     def resolve_chunk_condition(self, chunk: Chunk) -> tuple[str, int]:
         """Resolve effective (caption, seed) per Section 7 exact match rule."""
+        opts = self.resolve_chunk_synth_options(chunk)
+        return opts.caption, opts.seed
+
+    def resolve_chunk_synth_options(
+        self,
+        chunk: Chunk,
+        *,
+        fallback_spec: SpeakerSpec | None = None,
+    ) -> ResolvedChunkSynthOptions:
+        """Resolve full synthesis options for a chunk combining registry, SpeakerSpec, and job defaults."""
+        spec = self.speakers.get(chunk.speaker) or fallback_spec
         speaker_reg = self.caption_registry.get(chunk.speaker, {})
         override = speaker_reg.get(chunk.text)
         if isinstance(override, dict):
             caption = str(override.get("caption", ""))
-            seed = int(override.get("seed", self.default_seed))
-            return caption, seed
+            seed = int(override.get("seed", spec.default_seed if spec else self.default_seed))
+        elif spec is not None:
+            caption = spec.moaning_caption if chunk.is_moaning else spec.normal_caption
+            seed = spec.default_seed
+        else:
+            caption = ""
+            seed = self.default_seed
 
-        spec = self.speakers.get(chunk.speaker)
-        if spec is not None:
-            return spec.normal_caption, spec.default_seed
-        return "", self.default_seed
+        trunc = (
+            spec.truncation_factor
+            if (spec is not None and spec.truncation_factor is not None)
+            else self.truncation_factor
+        )
+        dur_scale = float(spec.duration_scale) if spec is not None else 1.0
+        steps = (
+            int(spec.num_steps)
+            if (spec is not None and spec.num_steps is not None and int(spec.num_steps) > 0)
+            else None
+        )
+        cfg_text = float(spec.cfg_scale_text) if spec is not None else 3.0
+        cfg_cap = float(spec.cfg_scale_caption) if spec is not None else 3.0
+        cfg_spk = float(spec.cfg_scale_speaker) if spec is not None else 5.0
+
+        return ResolvedChunkSynthOptions(
+            caption=caption,
+            seed=int(seed),
+            truncation_factor=trunc,
+            duration_scale=dur_scale,
+            num_steps=steps,
+            cfg_scale_text=cfg_text,
+            cfg_scale_caption=cfg_cap,
+            cfg_scale_speaker=cfg_spk,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

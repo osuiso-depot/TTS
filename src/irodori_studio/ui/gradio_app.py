@@ -24,11 +24,18 @@ from ..drive_storage import (
     save_user_dictionaries,
 )
 from ..gpu_profile import MODEL_PRESETS
-from ..preset_manager import PresetManager
+from ..preset_manager import DEFAULT_MOANING_CAPTION, DEFAULT_NORMAL_CAPTION, PresetManager
 from ..script_spec.extractor import extract_novel_to_job
 from ..script_spec.moaning_rules import apply_moaning_rules
 from ..script_spec.schema import ScriptJob, SpeakerSpec
 from ..script_spec.verifier import run_structural_verification
+from ..setting_preset_manager import (
+    SettingPreset,
+    SettingPresetManager,
+    resolve_unified_speaker_ref,
+    unified_speaker_choices,
+    voice_preset_to_speaker_spec,
+)
 from ..tts_engine import BaseTTSEngine, IrodoriTTSEngine, MockTTSEngine
 
 QUICK_EMOJIS: list[tuple[str, str]] = [
@@ -44,6 +51,16 @@ QUICK_EMOJIS: list[tuple[str, str]] = [
     ("😭", "泣き声・嗚咽"),
     ("🫶", "優しく"),
     ("⏸️", "間・沈黙"),
+]
+
+# Empirically verified Hybrid E-pattern building blocks (insert_text, button_label)
+OHO_QUICK_TOKENS: list[tuple[str, str]] = [
+    ("💥", "💥 勢い"),
+    ("💥🥵", "💥🥵 オホ頭尾"),
+    ("💋💋", "💋💋 湿り台詞"),
+    ("😭🥺", "😭🥺 震え台詞"),
+    ("お゛", "お゛ 濁点母音"),
+    ("\u3000", "␣ 全角間"),
 ]
 
 CUSTOM_CSS = """
@@ -65,17 +82,64 @@ def _template_dir_default() -> Path:
     return Path(__file__).resolve().parents[3] / "config_templates"
 
 
-def _speakers_from_presets(pm: PresetManager) -> dict[str, SpeakerSpec]:
+def _speakers_from_presets(
+    pm: PresetManager,
+    spm: SettingPresetManager | None = None,
+) -> dict[str, SpeakerSpec]:
     specs: dict[str, SpeakerSpec] = {}
     for p in pm.list_presets():
-        specs[p.display_name] = SpeakerSpec(
-            name=p.display_name,
-            preset_id=p.preset_id,
-            normal_caption=p.normal_caption,
-            moaning_caption=p.moaning_caption,
-            default_seed=p.default_seed,
-        )
+        specs[p.display_name] = voice_preset_to_speaker_spec(p)
+    if spm is not None:
+        for sp in spm.list_presets():
+            specs[sp.display_name] = spm.to_speaker_spec(sp, pm)
     return specs
+
+
+def _job_speaker_names(job: ScriptJob | None) -> list[str]:
+    if job is None:
+        return []
+    seen: list[str] = []
+    for sp in job.spans:
+        if sp.speaker not in ("", "SKIP", "要確認") and sp.speaker not in seen:
+            seen.append(sp.speaker)
+    for name in job.speakers:
+        if name not in ("", "SKIP", "要確認") and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def _format_job_speakers_summary(
+    job: ScriptJob | None,
+    preset_manager: PresetManager,
+    setting_preset_manager: SettingPresetManager,
+) -> str:
+    if job is None:
+        return "台本を読み込むか本文を抽出すると、話者ごとの適用プリセットと詳細パラメータを確認・変更できます。"
+    names = _job_speaker_names(job)
+    if not names:
+        return "有効な話者がまだ割り当てられていません。"
+    lines = ["**現在の話者別設定:**"]
+    for name in names:
+        spec = job.speakers.get(name)
+        if spec is None:
+            lines.append(f"- `{name}`: （未登録・既定値で推論）")
+            continue
+        if spec.setting_preset_id:
+            sp_obj = setting_preset_manager.resolve_preset(spec.setting_preset_id)
+            badge = f"⭐ 設定プリセット `{sp_obj.display_name if sp_obj else spec.setting_preset_id}`"
+        elif spec.preset_id:
+            vp_obj = preset_manager.resolve_speaker(spec.preset_id)
+            badge = f"🎤 ベース音声 `{vp_obj.display_name if vp_obj else spec.preset_id}`"
+        else:
+            badge = "（参照音声なし）"
+        trunc = spec.truncation_factor if spec.truncation_factor is not None else job.truncation_factor
+        steps_txt = f"Steps={spec.num_steps}" if (spec.num_steps and spec.num_steps > 0) else "Steps=既定"
+        lines.append(
+            f"- **`{name}`** → {badge} ｜ 話速 `x{spec.duration_scale:.2f}` / Seed `{spec.default_seed}` / "
+            f"Trunc `{trunc:.2f}` / `{steps_txt}` / "
+            f"CFG `({spec.cfg_scale_text:.1f}/{spec.cfg_scale_caption:.1f}/{spec.cfg_scale_speaker:.1f})`"
+        )
+    return "\n".join(lines)
 
 
 def _job_to_table_rows(job: ScriptJob) -> list[list[Any]]:
@@ -106,6 +170,7 @@ def _sync_table_into_job(
     table_data: Any,
     dicts: UserDictionaries,
     preset_manager: PresetManager,
+    setting_preset_manager: SettingPresetManager | None = None,
 ) -> tuple[ScriptJob, str]:
     """Apply edits from the Gradio Dataframe back into ScriptJob and recompute rules."""
     if table_data is None:
@@ -134,17 +199,17 @@ def _sync_table_into_job(
         speaker_val = str(row[2]).strip() or job.default_speaker or "要確認"
         sp.speaker = speaker_val
 
-        # Register speaker metadata if matched to a preset
+        # Register speaker metadata if matched to a setting preset or base voice preset
         if speaker_val not in job.speakers and speaker_val not in ("SKIP", "要確認"):
-            preset = preset_manager.resolve_speaker(speaker_val)
-            if preset is not None:
-                job.speakers[speaker_val] = SpeakerSpec(
-                    name=speaker_val,
-                    preset_id=preset.preset_id,
-                    normal_caption=preset.normal_caption,
-                    moaning_caption=preset.moaning_caption,
-                    default_seed=preset.default_seed,
-                )
+            resolved = resolve_unified_speaker_ref(
+                speaker_val,
+                preset_manager,
+                setting_preset_manager,
+                speaker_name=speaker_val,
+            )
+            if resolved is not None:
+                _, spec = resolved
+                job.speakers[speaker_val] = spec
 
         moan_flag = row[3] in (True, "True", "true", "1", 1)
         if moan_flag:
@@ -194,8 +259,10 @@ def build_studio_app(
     layout: DriveLayout,
     engine: BaseTTSEngine,
     preset_manager: PresetManager,
+    setting_preset_manager: SettingPresetManager | None = None,
 ) -> gr.Blocks:
     """Build the 3-tab low-cognitive-load Gradio Studio UI."""
+    spm = setting_preset_manager or SettingPresetManager(layout.setting_presets)
     dicts_holder: dict[str, UserDictionaries] = {
         "dicts": load_user_dictionaries(layout.config)
     }
@@ -214,6 +281,34 @@ def build_studio_app(
         choices = _preset_choices()
         return choices[0][1] if choices else None
 
+    def _sp_voice_choices() -> list[tuple[str, str]]:
+        return [("（参照音声なし）", "")] + _preset_choices()
+
+    def _os_setting_choices() -> list[tuple[str, str]]:
+        return spm.dropdown_choices(
+            preset_manager,
+            include_empty=True,
+            empty_label="（未選択：手動 / ベース音声設定）",
+        )
+
+    def _sp_manage_choices() -> list[tuple[str, str]]:
+        return spm.dropdown_choices(
+            preset_manager,
+            include_empty=True,
+            empty_label="（新規作成）",
+        )
+
+    def _default_sp_manage_id() -> str:
+        presets = spm.list_presets()
+        return presets[0].setting_id if presets else ""
+
+    def _unified_choices() -> list[tuple[str, str]]:
+        return unified_speaker_choices(preset_manager, spm)
+
+    def _default_unified_ref() -> str | None:
+        choices = _unified_choices()
+        return choices[0][1] if choices else None
+
     def _style_choices() -> list[str]:
         styles = _get_dicts().caption_presets.get("oneshot_style_presets", {})
         if isinstance(styles, dict) and styles:
@@ -226,12 +321,26 @@ def build_studio_app(
         return sorted(p.name for p in layout.projects.glob("*.json"))
 
     def _header_md() -> str:
-        cnt = len(preset_manager.list_presets())
+        voice_cnt = len(preset_manager.list_presets())
+        setting_cnt = len(spm.list_presets())
         return (
             "## 🎙️ Irodori-TTS Colab Studio\n"
             f"**環境**: {engine.gpu.summary_text} ｜ **モデル**: `{engine.profile.label}` "
-            f"(`{engine.profile.model_precision}`) ｜ **登録プリセット**: {cnt}名 "
-            f"（`{layout.presets}`）"
+            f"(`{engine.profile.model_precision}`) ｜ **ベース音声**: {voice_cnt}名 ｜ "
+            f"**設定プリセット**: {setting_cnt}件"
+        )
+
+    def _setting_summary_md(sp: SettingPreset | None) -> str:
+        if sp is None:
+            return (
+                "ベース音声プリセットから自由に調整できます。"
+                "お気に入りの設定ができたら右側の保存欄から **設定プリセット** として保存してください。"
+            )
+        notes_part = f" ｜ メモ: {sp.notes}" if sp.notes else ""
+        return (
+            f"⭐ **設定プリセット適用中: `{sp.display_name}`**（{sp.summary_line(preset_manager)}）{notes_part}\n\n"
+            f"- 通常キャプション: {sp.normal_caption or '(未設定)'}\n"
+            f"- 喘ぎキャプション: {sp.moaning_caption or '(未設定)'}"
         )
 
     blocks_kwargs: dict[str, Any] = {"title": "Irodori-TTS Colab Studio"}
@@ -248,17 +357,30 @@ def build_studio_app(
             with gr.Tab("🎙️ ワンショット音声作成"):
                 with gr.Row():
                     with gr.Column(scale=6):
+                        with gr.Group():
+                            with gr.Row():
+                                os_setting_preset = gr.Dropdown(
+                                    label="🎭 設定プリセット（オリジナルキャラ設定を復元）",
+                                    choices=_os_setting_choices(),
+                                    value="",
+                                    interactive=True,
+                                    scale=5,
+                                )
+                                os_reload_presets_btn = gr.Button("🔄 Drive再読込", scale=1)
+                            os_setting_summary = gr.Markdown(_setting_summary_md(None))
+
                         with gr.Row():
                             os_preset = gr.Dropdown(
-                                label="プリセット音声（キャラクター切替）",
+                                label="🎤 ベース音声プリセット（声質ソース / テンプレート）",
                                 choices=_preset_choices(),
                                 value=_default_preset_id(),
                                 interactive=True,
-                                scale=5,
+                                scale=4,
                             )
-                            os_reload_presets_btn = gr.Button("🔄 Drive再読込", scale=1)
+                            os_load_base_btn = gr.Button("📋 ベース既定値を読込", scale=2)
+
                         os_preview_audio = gr.Audio(
-                            label="選択中キャラの参照サンプル試聴",
+                            label="選択中ベース音声の参照サンプル試聴",
                             value=(
                                 str(preset_manager.get_preview_clip(_default_preset_id()))
                                 if _default_preset_id()
@@ -280,6 +402,11 @@ def build_studio_app(
                                 value=_style_choices()[0],
                                 scale=2,
                             )
+                            os_apply_style_params_btn = gr.Button(
+                                "✨ 推奨パラメータ反映",
+                                size="sm",
+                                scale=1,
+                            )
                             os_format = gr.Radio(
                                 label="出力形式",
                                 choices=[("WAV (48kHz)", "wav"), ("MP3", "mp3"), ("OGG", "ogg")],
@@ -287,7 +414,7 @@ def build_studio_app(
                                 scale=2,
                             )
 
-                        with gr.Accordion("✨ 絵文字クイック挿入（Irodori公式対応）", open=False):
+                        with gr.Accordion("✨ 絵文字・おほ声E型クイック挿入（Irodori公式対応）", open=False):
                             with gr.Row():
                                 for emoji, desc in QUICK_EMOJIS[:6]:
                                     btn = gr.Button(f"{emoji} {desc}", size="sm", elem_classes=["emoji-btn"])
@@ -304,10 +431,18 @@ def build_studio_app(
                                         inputs=[os_text],
                                         outputs=[os_text],
                                     )
+                            with gr.Row():
+                                for token, label in OHO_QUICK_TOKENS:
+                                    btn = gr.Button(label, size="sm", elem_classes=["emoji-btn"])
+                                    btn.click(
+                                        fn=lambda cur, tok=token: (cur or "") + tok,
+                                        inputs=[os_text],
+                                        outputs=[os_text],
+                                    )
 
                         with gr.Accordion("⚙️ 詳細設定（バックエンド・上級者向け）", open=False):
                             os_apply_note = gr.Checkbox(
-                                label="note前処理を適用（伏せ字置換・キス音👅・記号除去・オホ声/ちゅっ）",
+                                label="note前処理を適用（伏せ字置換・キス音👅・記号除去・オホ声/ちゅっ ※おほ声スタイル時は表現記号を保持）",
                                 value=True,
                             )
                             with gr.Row():
@@ -316,7 +451,7 @@ def build_studio_app(
                                     label="Truncation Factor",
                                     minimum=0.5,
                                     maximum=1.0,
-                                    step=0.05,
+                                    step=0.01,
                                     value=0.85,
                                 )
                                 os_dur_scale = gr.Slider(
@@ -331,10 +466,10 @@ def build_studio_app(
                                     label="Sampling Steps (0=モデル既定)", value=0, precision=0
                                 )
                                 os_cfg_text = gr.Slider(label="CFG Text", minimum=1.0, maximum=7.0, step=0.5, value=3.0)
-                                os_cfg_cap = gr.Slider(label="CFG Caption", minimum=1.0, maximum=7.0, step=0.5, value=3.0)
+                                os_cfg_cap = gr.Slider(label="CFG Caption", minimum=1.0, maximum=12.0, step=0.5, value=3.0)
                                 os_cfg_spk = gr.Slider(label="CFG Speaker", minimum=1.0, maximum=9.0, step=0.5, value=5.0)
                             os_cap_override = gr.Textbox(
-                                label="キャプション手動上書き（空欄ならプリセット設定を使用）",
+                                label="キャプション手動上書き（空欄なら設定プリセット／ベース音声設定を使用）",
                                 placeholder="例: 若い女性の声。息を乱し、熱っぽく潤んだ響きで話す。",
                                 lines=2,
                             )
@@ -346,83 +481,22 @@ def build_studio_app(
                         os_download = gr.File(label="ローカル保存用ダウンロード")
                         os_info = gr.Markdown("テキストを入力して「音声を生成」を押してください。")
 
-                def _on_os_preset_change(pid: str | None) -> str | None:
-                    if not pid:
-                        return None
-                    clip = preset_manager.get_preview_clip(pid)
-                    return str(clip) if clip else None
-
-                os_preset.change(_on_os_preset_change, inputs=[os_preset], outputs=[os_preview_audio])
-
-                def _on_os_generate(
-                    text: str,
-                    pid: str | None,
-                    style: str,
-                    fmt: AudioFormat,
-                    apply_note: bool,
-                    seed: float,
-                    trunc: float,
-                    dur_scale: float,
-                    steps: float,
-                    cfg_t: float,
-                    cfg_c: float,
-                    cfg_s: float,
-                    cap_over: str,
-                ):
-                    try:
-                        res = run_oneshot(
-                            text=text,
-                            preset_id=pid,
-                            style_name=style,
-                            export_format=fmt,
-                            engine=engine,
-                            preset_manager=preset_manager,
-                            layout=layout,
-                            dicts=_get_dicts(),
-                            apply_note_transforms=apply_note,
-                            seed=int(seed),
-                            truncation_factor=float(trunc),
-                            duration_scale=float(dur_scale),
-                            num_steps=int(steps) if int(steps) > 0 else None,
-                            cfg_scale_text=float(cfg_t),
-                            cfg_scale_caption=float(cfg_c),
-                            cfg_scale_speaker=float(cfg_s),
-                            caption_override=cap_over or "",
-                        )
-                        warn_txt = (
-                            "\n- ⚠️ " + "\n- ⚠️ ".join(res.warnings) if res.warnings else ""
-                        )
-                        info = (
-                            f"### ✅ 生成完了（{res.duration_sec:.2f}秒 / 処理 {res.elapsed_sec:.2f}秒）\n"
-                            f"- **合成テキスト**: `{res.synthesis_text}`\n"
-                            f"- **適用キャプション**: {res.effective_caption or '(なし)'}\n"
-                            f"- **Seed**: `{res.used_seed}`\n"
-                            f"- **Drive保存パス**: `{res.audio_path}`"
-                            f"{warn_txt}"
-                        )
-                        return str(res.audio_path), str(res.audio_path), info
-                    except Exception as exc:
-                        return None, None, f"### ❌ エラー\n```\n{exc}\n```"
-
-                os_generate_btn.click(
-                    _on_os_generate,
-                    inputs=[
-                        os_text,
-                        os_preset,
-                        os_style,
-                        os_format,
-                        os_apply_note,
-                        os_seed,
-                        os_trunc,
-                        os_dur_scale,
-                        os_steps,
-                        os_cfg_text,
-                        os_cfg_cap,
-                        os_cfg_spk,
-                        os_cap_override,
-                    ],
-                    outputs=[os_out_audio, os_download, os_info],
-                )
+                        with gr.Group():
+                            gr.Markdown("#### 💾 現在のワンショット設定を「設定プリセット」として保存")
+                            os_save_name = gr.Textbox(
+                                label="設定プリセット名（オリジナルキャラ名など）",
+                                placeholder="例: オリキャラ_桜（落ち着いたお姉さん）",
+                            )
+                            os_save_notes = gr.Textbox(
+                                label="メモ（任意）",
+                                placeholder="例: ベース声より少しゆっくり・優しめ",
+                                lines=1,
+                            )
+                            os_save_setting_btn = gr.Button(
+                                "💾 設定プリセットをDriveへ保存（同名は上書き）",
+                                variant="secondary",
+                            )
+                            os_save_msg = gr.Markdown("")
 
             # ================================================================
             # TAB 2: NOVEL / SCRIPT BATCH STUDIO
@@ -431,6 +505,7 @@ def build_studio_app(
                 gr.Markdown(
                     "ローカルのAntigravityエージェントが作成した `script_job.json` を読み込むか、"
                     "下の欄へ小説本文を直接貼り付けて機械抽出＋手動微調整で一括音声化できます。"
+                    "話者には **⭐ 設定プリセット** または **🎤 ベース音声プリセット** のどちらも適用できます。"
                 )
 
                 with gr.Row():
@@ -475,18 +550,42 @@ def build_studio_app(
                                 )
                             with gr.Row():
                                 nb_default_speaker = gr.Dropdown(
-                                    label="既定話者（セリフ・心情・キス擬音）",
-                                    choices=_preset_choices(),
-                                    value=_default_preset_id(),
+                                    label="既定話者（設定プリセット / ベース音声）",
+                                    choices=_unified_choices(),
+                                    value=_default_unified_ref(),
                                 )
                                 nb_narrator_speaker = gr.Dropdown(
                                     label="ナレーター話者（一般小説モード時）",
-                                    choices=_preset_choices(),
-                                    value=_default_preset_id(),
+                                    choices=_unified_choices(),
+                                    value=_default_unified_ref(),
                                 )
                                 nb_extract_btn = gr.Button("📝 本文から台本を抽出", variant="secondary")
 
                 nb_status_md = gr.Markdown("台本を読み込むか、本文を抽出してください。")
+
+                with gr.Accordion("🎭 話者への設定プリセット適用（キャラ声当て・詳細パラメータ反映）", open=True):
+                    nb_speakers_summary_md = gr.Markdown(
+                        _format_job_speakers_summary(None, preset_manager, spm)
+                    )
+                    with gr.Row():
+                        nb_map_target_speaker = gr.Dropdown(
+                            label="適用先の台本話者",
+                            choices=[],
+                            interactive=True,
+                            scale=3,
+                        )
+                        nb_map_preset = gr.Dropdown(
+                            label="適用する設定プリセット / ベース音声",
+                            choices=_unified_choices(),
+                            value=_default_unified_ref(),
+                            interactive=True,
+                            scale=5,
+                        )
+                        nb_apply_speaker_preset_btn = gr.Button(
+                            "✨ この話者に設定を適用",
+                            variant="secondary",
+                            scale=2,
+                        )
 
                 df_kwargs: dict[str, Any] = {
                     "label": "台本プレビュー＆微調整テーブル（話者・喘ぎON/OFF・間・seedを直接編集可能）",
@@ -532,201 +631,120 @@ def build_studio_app(
                             nb_verify_btn = gr.Button("🔍 内容照合（独立再生成ハッシュ検証）")
                         nb_verify_md = gr.Markdown("")
 
-                def _load_job_object(job: ScriptJob):
-                    state_holder["job"] = job
-                    state_holder["records"] = []
-                    ver = run_structural_verification(job)
-                    return (
-                        job.project_name,
-                        _job_to_table_rows(job),
-                        ver.to_markdown(),
-                    )
-
-                def _on_upload_json(file_path: str | None):
-                    if not file_path:
-                        return gr.update(), gr.update(), "JSONファイルを選択してください。"
-                    try:
-                        job = ScriptJob.load_json(file_path)
-                        return _load_job_object(job)
-                    except Exception as exc:
-                        return gr.update(), gr.update(), f"❌ JSON読込エラー: {exc}"
-
-                def _on_load_drive_json(filename: str | None):
-                    if not filename:
-                        return gr.update(), gr.update(), "Driveのプロジェクトを選択してください。"
-                    path = layout.projects / filename
-                    return _on_upload_json(str(path))
-
-                nb_json_upload.change(
-                    _on_upload_json,
-                    inputs=[nb_json_upload],
-                    outputs=[nb_project_name, nb_table, nb_status_md],
-                )
-                nb_load_drive_btn.click(
-                    _on_load_drive_json,
-                    inputs=[nb_drive_json],
-                    outputs=[nb_project_name, nb_table, nb_status_md],
-                )
-
-                def _on_extract_novel(
-                    novel_text: str,
-                    project_name: str,
-                    mode: str,
-                    default_pid: str | None,
-                    narrator_pid: str | None,
-                ):
-                    if not novel_text.strip():
-                        return [], "⚠️ 小説本文を入力してください。"
-                    dicts = _get_dicts()
-                    speakers = _speakers_from_presets(preset_manager)
-                    def_preset = preset_manager.resolve_speaker(default_pid) if default_pid else None
-                    nar_preset = preset_manager.resolve_speaker(narrator_pid) if narrator_pid else None
-                    default_sp = def_preset.display_name if def_preset else ""
-                    narrator_sp = nar_preset.display_name if nar_preset else default_sp
-
-                    job = extract_novel_to_job(
-                        novel_text,
-                        project_name=project_name.strip() or "novel_session",
-                        mode=mode,  # type: ignore[arg-type]
-                        speakers=speakers,
-                        default_speaker=default_sp,
-                        narrator_speaker=narrator_sp,
-                        replacement_table=dicts.replacement_table,
-                        ignore_symbols=dicts.ignore_symbols,
-                        auto_assign_default_speaker=True,
-                    )
-                    # Automatically apply mechanical Condition ② moaning detection so preview is ready
-                    apply_moaning_rules(
-                        job,
-                        cond1_span_ids=[],
-                        moaning_lexicon=dicts.moaning_lexicon,
-                        replacement_table=dicts.replacement_table,
-                        ignore_symbols=dicts.ignore_symbols,
-                        dry_run=False,
-                        allow_unresolved_speakers=(mode == "general_novel"),
-                    )
-                    state_holder["job"] = job
-                    state_holder["records"] = []
-                    ver = run_structural_verification(job)
-                    return _job_to_table_rows(job), ver.to_markdown()
-
-                nb_extract_btn.click(
-                    _on_extract_novel,
-                    inputs=[nb_novel_text, nb_project_name, nb_mode, nb_default_speaker, nb_narrator_speaker],
-                    outputs=[nb_table, nb_status_md],
-                )
-
-                def _on_sync_table(table_data: Any):
-                    job: ScriptJob | None = state_holder.get("job")
-                    if job is None:
-                        return gr.update(), "先に台本を読み込むか本文を抽出してください。"
-                    job, summary = _sync_table_into_job(job, table_data, _get_dicts(), preset_manager)
-                    state_holder["job"] = job
-                    return _job_to_table_rows(job), summary
-
-                nb_sync_btn.click(_on_sync_table, inputs=[nb_table], outputs=[nb_table, nb_status_md])
-
-                def _run_batch_common(
-                    table_data: Any,
-                    project_name: str,
-                    fmt: AudioFormat,
-                    force_chunks: set[int] | None,
-                    progress: gr.Progress = gr.Progress(),
-                ):
-                    job: ScriptJob | None = state_holder.get("job")
-                    if job is None:
-                        return None, None, None, gr.update(choices=[], value=None), "❌ 台本がありません。"
-                    if project_name.strip():
-                        job.project_name = project_name.strip()
-                    job, _ = _sync_table_into_job(job, table_data, _get_dicts(), preset_manager)
-                    state_holder["job"] = job
-
-                    def _cb(cur: int, total: int, msg: str) -> None:
-                        progress((cur, total), desc=msg)
-
-                    try:
-                        res = run_script_batch(
-                            job=job,
-                            export_format=fmt,
-                            engine=engine,
-                            preset_manager=preset_manager,
-                            layout=layout,
-                            force_regenerate_chunks=force_chunks,
-                            progress_cb=_cb,
-                        )
-                        state_holder["records"] = res.records
-                        chunk_choices = [
-                            (
-                                f"#{r.chunk_index:03d} [{r.speaker}{'/喘ぎ' if r.is_moaning else ''}] {r.synthesis_text[:28]}",
-                                str(r.wav_path),
-                            )
-                            for r in res.records
-                        ]
-                        status = (
-                            f"### ✅ 一括生成完了（合計 {res.total_duration_sec:.1f}秒 / 処理 {res.elapsed_sec:.1f}秒）\n"
-                            f"- **新規生成**: {res.generated_count} チャンク / **キャッシュ再利用**: {res.reused_count} チャンク\n"
-                            f"- **Drive保存先**: `{res.project_dir}`\n\n"
-                            f"{res.structural_report_md}"
-                        )
-                        return (
-                            str(res.merged_audio_path),
-                            str(res.merged_audio_path),
-                            str(res.zip_path),
-                            gr.update(
-                                choices=chunk_choices,
-                                value=chunk_choices[0][1] if chunk_choices else None,
-                            ),
-                            status,
-                        )
-                    except Exception as exc:
-                        return None, None, None, gr.update(), f"### ❌ 生成エラー\n```\n{exc}\n```"
-
-                nb_run_btn.click(
-                    lambda tbl, pname, fmt, progress=gr.Progress(): _run_batch_common(
-                        tbl, pname, fmt, None, progress
-                    ),
-                    inputs=[nb_table, nb_project_name, nb_export_format],
-                    outputs=[nb_merged_audio, nb_merged_dl, nb_zip_dl, nb_chunk_selector, nb_status_md],
-                )
-
-                nb_regen_btn.click(
-                    lambda tbl, pname, fmt, idx, progress=gr.Progress(): _run_batch_common(
-                        tbl, pname, fmt, {int(idx)}, progress
-                    ),
-                    inputs=[nb_table, nb_project_name, nb_export_format, nb_regen_chunk_idx],
-                    outputs=[nb_merged_audio, nb_merged_dl, nb_zip_dl, nb_chunk_selector, nb_status_md],
-                )
-
-                nb_chunk_selector.change(
-                    lambda path: path,
-                    inputs=[nb_chunk_selector],
-                    outputs=[nb_chunk_audio],
-                )
-
-                def _on_verify_content():
-                    job: ScriptJob | None = state_holder.get("job")
-                    records: list[ChunkAudioRecord] = state_holder.get("records") or []
-                    if job is None or not records:
-                        return "⚠️ 先に一括生成を実行してから内容照合を行ってください。"
-                    rep = verify_batch_contents(
-                        job=job,
-                        records=records,
-                        engine=engine,
-                        preset_manager=preset_manager,
-                    )
-                    return rep.to_markdown()
-
-                nb_verify_btn.click(_on_verify_content, outputs=[nb_verify_md])
-
             # ================================================================
             # TAB 3: PRESETS, R18 DICTIONARIES, AND GPU / MODEL SETTINGS
             # ================================================================
             with gr.Tab("🎭 プリセット・辞書・環境設定"):
-                with gr.Accordion("🎤 キャラクタープリセット編集＆新規追加", open=True):
+                with gr.Accordion(
+                    "🎭 設定プリセット管理（オリジナルキャラ設定・詳細パラメータ統合）",
+                    open=True,
+                ):
+                    gr.Markdown(
+                        "ベース音声プリセット＋通常/喘ぎキャプション＋詳細設定（話速・Seed・Truncation・Steps・CFG等）を統合した"
+                        "キャラクター運用設定を編集・複製・削除できます。ワンショットタブから直接保存することも可能です。"
+                    )
+                    with gr.Row():
+                        sp_select = gr.Dropdown(
+                            label="編集する設定プリセット",
+                            choices=_sp_manage_choices(),
+                            value=_default_sp_manage_id(),
+                            interactive=True,
+                            scale=5,
+                        )
+                        sp_reload_btn = gr.Button("🔄 Drive再読込", scale=1)
+
+                    with gr.Row():
+                        with gr.Column(scale=6):
+                            sp_display_name = gr.Textbox(
+                                label="設定プリセット名（オリジナルキャラ名）",
+                                placeholder="例: オリキャラ_桜",
+                            )
+                            with gr.Row():
+                                sp_voice_preset = gr.Dropdown(
+                                    label="ベース音声プリセット（声質ソース）",
+                                    choices=_sp_voice_choices(),
+                                    value=_default_preset_id() or "",
+                                    interactive=True,
+                                    scale=4,
+                                )
+                                sp_copy_base_btn = gr.Button("📋 ベース既定値を取り込む", scale=2)
+                            sp_preview = gr.Audio(
+                                label="選択中ベース音声の参照サンプル試聴",
+                                value=(
+                                    str(preset_manager.get_preview_clip(_default_preset_id()))
+                                    if _default_preset_id()
+                                    and preset_manager.get_preview_clip(_default_preset_id())
+                                    else None
+                                ),
+                                type="filepath",
+                                interactive=False,
+                            )
+                            sp_normal_cap = gr.Textbox(label="通常キャプション", lines=2)
+                            sp_moan_cap = gr.Textbox(label="喘ぎ専用キャプション", lines=2)
+                            sp_cap_override = gr.Textbox(
+                                label="ワンショット用キャプション手動上書き（空欄なら通常/喘ぎキャプションを使用）",
+                                lines=2,
+                            )
+                            sp_notes = gr.Textbox(label="メモ（キャラ特徴・調整メモ）", lines=2)
+
+                        with gr.Column(scale=6):
+                            gr.Markdown("#### ⚙️ 詳細設定パラメータ（ワンショット・台本バッチ共通）")
+                            with gr.Row():
+                                sp_style = gr.Dropdown(
+                                    label="ワンショット既定演出スタイル",
+                                    choices=_style_choices(),
+                                    value=_style_choices()[0],
+                                )
+                                sp_apply_note = gr.Checkbox(
+                                    label="note前処理を適用（ワンショット時）",
+                                    value=True,
+                                )
+                            with gr.Row():
+                                sp_seed = gr.Number(label="Seed", value=42, precision=0)
+                                sp_trunc = gr.Slider(
+                                    label="Truncation Factor",
+                                    minimum=0.5,
+                                    maximum=1.0,
+                                    step=0.01,
+                                    value=0.85,
+                                )
+                                sp_dur_scale = gr.Slider(
+                                    label="話速 / 長さ倍率",
+                                    minimum=0.7,
+                                    maximum=1.4,
+                                    step=0.05,
+                                    value=1.0,
+                                )
+                            with gr.Row():
+                                sp_steps = gr.Number(
+                                    label="Sampling Steps (0=モデル既定)", value=0, precision=0
+                                )
+                                sp_cfg_text = gr.Slider(
+                                    label="CFG Text", minimum=1.0, maximum=7.0, step=0.5, value=3.0
+                                )
+                                sp_cfg_cap = gr.Slider(
+                                    label="CFG Caption", minimum=1.0, maximum=12.0, step=0.5, value=3.0
+                                )
+                                sp_cfg_spk = gr.Slider(
+                                    label="CFG Speaker", minimum=1.0, maximum=9.0, step=0.5, value=5.0
+                                )
+                            with gr.Row():
+                                sp_save_btn = gr.Button("💾 設定プリセットをDriveへ保存", variant="primary")
+                                sp_clone_btn = gr.Button("➕ 別名で新規保存", variant="secondary")
+                                sp_delete_btn = gr.Button("🗑️ 削除", variant="stop")
+                            sp_msg = gr.Markdown("")
+
+                with gr.Accordion(
+                    "🎤 ベース音声プリセット管理（参照音声素材・テンプレート既定値）",
+                    open=False,
+                ):
+                    gr.Markdown(
+                        "声質の元となる参照音声（WAV/潜在キャッシュ）と、設定プリセット作成時のベース（テンプレート）既定値を管理します。"
+                    )
                     with gr.Row():
                         with gr.Column(scale=6):
                             pm_select = gr.Dropdown(
-                                label="編集するプリセット",
+                                label="編集するベース音声プリセット",
                                 choices=_preset_choices(),
                                 value=_default_preset_id(),
                             )
@@ -741,14 +759,46 @@ def build_studio_app(
                                 type="filepath",
                                 interactive=False,
                             )
-                            pm_normal_cap = gr.Textbox(label="通常キャプション", lines=2)
-                            pm_moan_cap = gr.Textbox(label="喘ぎ専用キャプション", lines=2)
-                            pm_seed = gr.Number(label="既定Seed", value=42, precision=0)
-                            pm_save_btn = gr.Button("💾 キャプション・SeedをDriveへ保存", variant="primary")
+                            pm_normal_cap = gr.Textbox(label="ベース通常キャプション", lines=2)
+                            pm_moan_cap = gr.Textbox(label="ベース喘ぎ専用キャプション", lines=2)
+                            with gr.Row():
+                                pm_seed = gr.Number(label="既定Seed", value=42, precision=0)
+                                pm_trunc = gr.Slider(
+                                    label="既定Truncation",
+                                    minimum=0.5,
+                                    maximum=1.0,
+                                    step=0.01,
+                                    value=0.85,
+                                )
+                                pm_dur_scale = gr.Slider(
+                                    label="既定話速倍率",
+                                    minimum=0.7,
+                                    maximum=1.4,
+                                    step=0.05,
+                                    value=1.0,
+                                )
+                            with gr.Row():
+                                pm_steps = gr.Number(
+                                    label="既定Steps (0=モデル既定)", value=0, precision=0
+                                )
+                                pm_cfg_text = gr.Slider(
+                                    label="既定CFG Text", minimum=1.0, maximum=7.0, step=0.5, value=3.0
+                                )
+                                pm_cfg_cap = gr.Slider(
+                                    label="既定CFG Caption", minimum=1.0, maximum=12.0, step=0.5, value=3.0
+                                )
+                                pm_cfg_spk = gr.Slider(
+                                    label="既定CFG Speaker", minimum=1.0, maximum=9.0, step=0.5, value=5.0
+                                )
+                            with gr.Row():
+                                pm_save_btn = gr.Button("💾 ベース設定をDriveへ保存", variant="primary")
+                                pm_create_setting_btn = gr.Button(
+                                    "✨ このベースから設定プリセットを作成", variant="secondary"
+                                )
                             pm_msg = gr.Markdown("")
 
                         with gr.Column(scale=6):
-                            gr.Markdown("#### 新規キャラクター音声プリセットを追加")
+                            gr.Markdown("#### 新規ベース音声プリセットを追加")
                             new_game = gr.Textbox(label="作品名 / カテゴリ", value="Custom")
                             new_speaker = gr.Textbox(label="話者名", placeholder="例: ヒロインA")
                             new_files = gr.File(
@@ -756,7 +806,7 @@ def build_studio_app(
                                 file_count="multiple",
                                 type="filepath",
                             )
-                            new_add_btn = gr.Button("➕ プリセットを追加登録")
+                            new_add_btn = gr.Button("➕ ベース音声プリセットを追加登録")
                             new_add_msg = gr.Markdown("")
 
                 with gr.Accordion("📚 R18辞書設定（Drive/config/ へ永続保存）", open=False):
@@ -803,163 +853,1407 @@ def build_studio_app(
                             value=engine.profile.preset_key,
                         )
                         env_switch_btn = gr.Button("🔁 モデルを切替ロード", variant="secondary")
-                        env_warmup_btn = gr.Button("⚡ 全プリセット潜在 (.pt) を一括事前計算")
+                        env_warmup_btn = gr.Button("⚡ 全ベース音声の潜在 (.pt) を一括事前計算")
                     env_action_msg = gr.Markdown("")
 
-                def _load_preset_fields(pid: str | None):
-                    if not pid:
-                        return None, "", "", 42
-                    p = preset_manager.get_preset(pid)
-                    clip = preset_manager.get_preview_clip(pid)
-                    return str(clip) if clip else None, p.normal_caption, p.moaning_caption, p.default_seed
+        # ================================================================
+        # EVENT HANDLERS — TAB 1 (ONE-SHOT & SETTING PRESET SAVE/RESTORE)
+        # ================================================================
+        def _on_os_preset_change(pid: str | None) -> str | None:
+            if not pid:
+                return None
+            clip = preset_manager.get_preview_clip(pid)
+            return str(clip) if clip else None
 
-                pm_select.change(
-                    _load_preset_fields,
-                    inputs=[pm_select],
-                    outputs=[pm_preview, pm_normal_cap, pm_moan_cap, pm_seed],
+        os_preset.change(_on_os_preset_change, inputs=[os_preset], outputs=[os_preview_audio])
+
+        def _on_os_apply_style_params(style_name: str):
+            styles = _get_dicts().caption_presets.get("oneshot_style_presets", {})
+            style_cfg = styles.get(style_name, {}) if isinstance(styles, dict) else {}
+            rec = style_cfg.get("recommended_params") if isinstance(style_cfg, dict) else None
+            if not isinstance(rec, dict) or not rec:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    f"ℹ️ スタイル **`{style_name}`** には個別の推奨パラメータ定義がありません（現在の詳細設定を維持します）。",
+                )
+            apply_note = bool(rec.get("apply_note_transforms", True))
+            trunc = float(rec.get("truncation_factor", 0.85))
+            dur = float(rec.get("duration_scale", 1.0))
+            cfg_t = float(rec.get("cfg_scale_text", 3.0))
+            cfg_c = float(rec.get("cfg_scale_caption", 3.0))
+            cfg_s = float(rec.get("cfg_scale_speaker", 5.0))
+            cap_note = ""
+            style_cap = str(style_cfg.get("caption_override", "")).strip()
+            if style_cap:
+                cap_note = f"\n- スタイル標準キャプション（手動上書きが空欄時に自動適用）: {style_cap}"
+            summary = (
+                f"✨ スタイル **`{style_name}`** の推奨パラメータを反映しました："
+                f"`Trunc={trunc:.2f}` / `話速=x{dur:.2f}` / `CFG=({cfg_t:.1f}/{cfg_c:.1f}/{cfg_s:.1f})`"
+                f"{cap_note}"
+            )
+            return apply_note, trunc, dur, cfg_t, cfg_c, cfg_s, summary
+
+        os_apply_style_params_btn.click(
+            _on_os_apply_style_params,
+            inputs=[os_style],
+            outputs=[
+                os_apply_note,
+                os_trunc,
+                os_dur_scale,
+                os_cfg_text,
+                os_cfg_cap,
+                os_cfg_spk,
+                os_setting_summary,
+            ],
+        )
+
+        def _on_os_load_base_defaults(pid: str | None):
+            styles = _style_choices()
+            default_style = styles[0] if styles else "通常"
+            if not pid:
+                return (
+                    "",
+                    _setting_summary_md(None),
+                    default_style,
+                    True,
+                    42,
+                    0.85,
+                    1.0,
+                    0,
+                    3.0,
+                    3.0,
+                    5.0,
+                    "",
+                )
+            p = preset_manager.get_preset(pid)
+            summary = (
+                f"📋 ベース音声 **`{p.display_name}`** の既定テンプレート値を読み込みました。"
+                f"（話速 `x{p.duration_scale:.2f}` / Seed `{p.default_seed}` / Trunc `{p.truncation_factor:.2f}`）"
+            )
+            return (
+                "",
+                summary,
+                default_style,
+                True,
+                p.default_seed,
+                p.truncation_factor,
+                p.duration_scale,
+                p.num_steps,
+                p.cfg_scale_text,
+                p.cfg_scale_caption,
+                p.cfg_scale_speaker,
+                "",
+            )
+
+        os_load_base_btn.click(
+            _on_os_load_base_defaults,
+            inputs=[os_preset],
+            outputs=[
+                os_setting_preset,
+                os_setting_summary,
+                os_style,
+                os_apply_note,
+                os_seed,
+                os_trunc,
+                os_dur_scale,
+                os_steps,
+                os_cfg_text,
+                os_cfg_cap,
+                os_cfg_spk,
+                os_cap_override,
+            ],
+        )
+
+        def _on_os_setting_preset_change(setting_id: str | None):
+            if not setting_id:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    _setting_summary_md(None),
+                )
+            sp = spm.resolve_preset(setting_id)
+            if sp is None:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    f"⚠️ 設定プリセット `{setting_id}` が見つかりません。",
                 )
 
-                def _on_save_preset(pid: str | None, ncap: str, mcap: str, seed_v: float):
-                    if not pid:
-                        return "⚠️ プリセットを選択してください。"
-                    preset_manager.update_preset(
-                        pid,
-                        normal_caption=ncap,
-                        moaning_caption=mcap,
-                        default_seed=int(seed_v),
+            valid_voice_ids = {v for _, v in _preset_choices()}
+            voice_val = (
+                sp.voice_preset_id
+                if (sp.voice_preset_id and sp.voice_preset_id in valid_voice_ids)
+                else None
+            )
+            preview = (
+                str(preset_manager.get_preview_clip(voice_val))
+                if (voice_val and preset_manager.get_preview_clip(voice_val))
+                else None
+            )
+            styles = _style_choices()
+            style_val = sp.style_name if sp.style_name in styles else styles[0]
+            return (
+                voice_val,
+                preview,
+                style_val,
+                sp.apply_note_transforms,
+                sp.seed,
+                sp.truncation_factor,
+                sp.duration_scale,
+                sp.num_steps,
+                sp.cfg_scale_text,
+                sp.cfg_scale_caption,
+                sp.cfg_scale_speaker,
+                sp.caption_override,
+                sp.display_name,
+                sp.notes,
+                _setting_summary_md(sp),
+            )
+
+        os_setting_preset.change(
+            _on_os_setting_preset_change,
+            inputs=[os_setting_preset],
+            outputs=[
+                os_preset,
+                os_preview_audio,
+                os_style,
+                os_apply_note,
+                os_seed,
+                os_trunc,
+                os_dur_scale,
+                os_steps,
+                os_cfg_text,
+                os_cfg_cap,
+                os_cfg_spk,
+                os_cap_override,
+                os_save_name,
+                os_save_notes,
+                os_setting_summary,
+            ],
+        )
+
+        def _on_os_generate(
+            text: str,
+            pid: str | None,
+            style: str,
+            fmt: AudioFormat,
+            apply_note: bool,
+            seed: float,
+            trunc: float,
+            dur_scale: float,
+            steps: float,
+            cfg_t: float,
+            cfg_c: float,
+            cfg_s: float,
+            cap_over: str,
+            setting_id: str | None = None,
+        ):
+            try:
+                res = run_oneshot(
+                    text=text,
+                    preset_id=pid,
+                    style_name=style,
+                    export_format=fmt,
+                    engine=engine,
+                    preset_manager=preset_manager,
+                    layout=layout,
+                    dicts=_get_dicts(),
+                    apply_note_transforms=apply_note,
+                    seed=int(seed),
+                    truncation_factor=float(trunc),
+                    duration_scale=float(dur_scale),
+                    num_steps=int(steps) if int(steps) > 0 else None,
+                    cfg_scale_text=float(cfg_t),
+                    cfg_scale_caption=float(cfg_c),
+                    cfg_scale_speaker=float(cfg_s),
+                    caption_override=cap_over or "",
+                    setting_preset_id=setting_id or None,
+                    setting_preset_manager=spm,
+                )
+                warn_txt = (
+                    "\n- ⚠️ " + "\n- ⚠️ ".join(res.warnings) if res.warnings else ""
+                )
+                info = (
+                    f"### ✅ 生成完了（{res.duration_sec:.2f}秒 / 処理 {res.elapsed_sec:.2f}秒）\n"
+                    f"- **合成テキスト**: `{res.synthesis_text}`\n"
+                    f"- **適用キャプション**: {res.effective_caption or '(なし)'}\n"
+                    f"- **Seed**: `{res.used_seed}` ｜ **話速**: `x{float(dur_scale):.2f}`\n"
+                    f"- **Drive保存パス**: `{res.audio_path}`"
+                    f"{warn_txt}"
+                )
+                return str(res.audio_path), str(res.audio_path), info
+            except Exception as exc:
+                return None, None, f"### ❌ エラー\n```\n{exc}\n```"
+
+        os_generate_btn.click(
+            _on_os_generate,
+            inputs=[
+                os_text,
+                os_preset,
+                os_style,
+                os_format,
+                os_apply_note,
+                os_seed,
+                os_trunc,
+                os_dur_scale,
+                os_steps,
+                os_cfg_text,
+                os_cfg_cap,
+                os_cfg_spk,
+                os_cap_override,
+                os_setting_preset,
+            ],
+            outputs=[os_out_audio, os_download, os_info],
+        )
+
+        def _on_os_save_setting_preset(
+            save_name: str,
+            save_notes: str,
+            voice_pid: str | None,
+            style: str,
+            apply_note: bool,
+            seed: float,
+            trunc: float,
+            dur_scale: float,
+            steps: float,
+            cfg_t: float,
+            cfg_c: float,
+            cfg_s: float,
+            cap_over: str,
+            active_setting_id: str | None,
+        ):
+            try:
+                clean_name = (save_name or "").strip()
+                if not clean_name:
+                    raise ValueError("設定プリセット名を入力してください。")
+
+                existing = spm.find_by_display_name(clean_name)
+                active_sp = spm.resolve_preset(active_setting_id) if active_setting_id else None
+                if existing is None and active_sp is not None and active_sp.display_name.strip() == clean_name:
+                    existing = active_sp
+
+                caption_source = existing
+                if (
+                    caption_source is None
+                    and active_sp is not None
+                    and active_sp.voice_preset_id == voice_pid
+                ):
+                    caption_source = active_sp
+
+                base_voice = preset_manager.resolve_speaker(voice_pid) if voice_pid else None
+                normal_cap = (
+                    caption_source.normal_caption
+                    if caption_source is not None
+                    else (base_voice.normal_caption if base_voice is not None else DEFAULT_NORMAL_CAPTION)
+                )
+                moaning_cap = (
+                    caption_source.moaning_caption
+                    if caption_source is not None
+                    else (base_voice.moaning_caption if base_voice is not None else DEFAULT_MOANING_CAPTION)
+                )
+
+                style_presets = _get_dicts().caption_presets.get("oneshot_style_presets", {})
+                style_cfg = style_presets.get(style, {}) if isinstance(style_presets, dict) else {}
+                mode = str(style_cfg.get("mode", "normal"))
+                style_has_own_caption = bool(str(style_cfg.get("caption_override", "")).strip())
+                clean_override = (cap_over or "").strip()
+                if clean_override:
+                    if mode in ("moaning", "oho"):
+                        moaning_cap = clean_override
+                    elif not style_has_own_caption:
+                        normal_cap = clean_override
+
+                saved, created = spm.upsert_preset(
+                    display_name=clean_name,
+                    voice_preset_id=voice_pid,
+                    style_name=style,
+                    apply_note_transforms=bool(apply_note),
+                    normal_caption=normal_cap,
+                    moaning_caption=moaning_cap,
+                    caption_override=clean_override,
+                    seed=int(seed),
+                    truncation_factor=float(trunc),
+                    duration_scale=float(dur_scale),
+                    num_steps=max(0, int(steps or 0)),
+                    cfg_scale_text=float(cfg_t),
+                    cfg_scale_caption=float(cfg_c),
+                    cfg_scale_speaker=float(cfg_s),
+                    notes=(save_notes or "").strip(),
+                    setting_id=existing.setting_id if existing is not None else None,
+                    overwrite_same_name=True,
+                    voice_preset_manager=preset_manager,
+                )
+                action_label = "新規保存" if created else "上書き保存"
+                os_choices = _os_setting_choices()
+                sp_choices = _sp_manage_choices()
+                uni_choices = _unified_choices()
+                return (
+                    _header_md(),
+                    f"✅ 設定プリセット **`{saved.display_name}`** を{action_label}しました（`{saved.setting_id}.json`）。",
+                    gr.update(choices=os_choices, value=saved.setting_id),
+                    _setting_summary_md(saved),
+                    gr.update(choices=uni_choices),
+                    gr.update(choices=uni_choices),
+                    gr.update(choices=uni_choices),
+                    gr.update(choices=sp_choices),
+                )
+            except Exception as exc:
+                return (
+                    gr.update(),
+                    f"❌ 保存エラー: {exc}",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+
+        os_save_setting_btn.click(
+            _on_os_save_setting_preset,
+            inputs=[
+                os_save_name,
+                os_save_notes,
+                os_preset,
+                os_style,
+                os_apply_note,
+                os_seed,
+                os_trunc,
+                os_dur_scale,
+                os_steps,
+                os_cfg_text,
+                os_cfg_cap,
+                os_cfg_spk,
+                os_cap_override,
+                os_setting_preset,
+            ],
+            outputs=[
+                header_md,
+                os_save_msg,
+                os_setting_preset,
+                os_setting_summary,
+                nb_default_speaker,
+                nb_narrator_speaker,
+                nb_map_preset,
+                sp_select,
+            ],
+        )
+
+        # ================================================================
+        # EVENT HANDLERS — TAB 2 (NOVEL / SCRIPT BATCH STUDIO)
+        # ================================================================
+        def _speaker_dropdown_update(job: ScriptJob | None):
+            names = _job_speaker_names(job)
+            return gr.update(choices=names, value=names[0] if names else None)
+
+        def _load_job_object(job: ScriptJob):
+            state_holder["job"] = job
+            state_holder["records"] = []
+            ver = run_structural_verification(job)
+            return (
+                job.project_name,
+                _job_to_table_rows(job),
+                ver.to_markdown(),
+                _speaker_dropdown_update(job),
+                _format_job_speakers_summary(job, preset_manager, spm),
+            )
+
+        def _on_upload_json(file_path: str | None):
+            if not file_path:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    "JSONファイルを選択してください。",
+                    gr.update(),
+                    gr.update(),
+                )
+            try:
+                job = ScriptJob.load_json(file_path)
+                return _load_job_object(job)
+            except Exception as exc:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    f"❌ JSON読込エラー: {exc}",
+                    gr.update(),
+                    gr.update(),
+                )
+
+        def _on_load_drive_json(filename: str | None):
+            if not filename:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    "Driveのプロジェクトを選択してください。",
+                    gr.update(),
+                    gr.update(),
+                )
+            path = layout.projects / filename
+            return _on_upload_json(str(path))
+
+        nb_json_upload.change(
+            _on_upload_json,
+            inputs=[nb_json_upload],
+            outputs=[
+                nb_project_name,
+                nb_table,
+                nb_status_md,
+                nb_map_target_speaker,
+                nb_speakers_summary_md,
+            ],
+        )
+        nb_load_drive_btn.click(
+            _on_load_drive_json,
+            inputs=[nb_drive_json],
+            outputs=[
+                nb_project_name,
+                nb_table,
+                nb_status_md,
+                nb_map_target_speaker,
+                nb_speakers_summary_md,
+            ],
+        )
+
+        def _on_extract_novel(
+            novel_text: str,
+            project_name: str,
+            mode: str,
+            default_ref: str | None,
+            narrator_ref: str | None,
+        ):
+            if not novel_text.strip():
+                return (
+                    [],
+                    "⚠️ 小説本文を入力してください。",
+                    gr.update(choices=[], value=None),
+                    _format_job_speakers_summary(None, preset_manager, spm),
+                )
+            dicts = _get_dicts()
+            speakers = _speakers_from_presets(preset_manager, spm)
+
+            def_resolved = resolve_unified_speaker_ref(default_ref, preset_manager, spm)
+            nar_resolved = resolve_unified_speaker_ref(narrator_ref, preset_manager, spm)
+            default_sp = ""
+            if def_resolved is not None:
+                default_sp, def_spec = def_resolved
+                speakers[default_sp] = def_spec
+            narrator_sp = default_sp
+            if nar_resolved is not None:
+                narrator_sp, nar_spec = nar_resolved
+                speakers[narrator_sp] = nar_spec
+
+            job = extract_novel_to_job(
+                novel_text,
+                project_name=project_name.strip() or "novel_session",
+                mode=mode,  # type: ignore[arg-type]
+                speakers=speakers,
+                default_speaker=default_sp,
+                narrator_speaker=narrator_sp,
+                replacement_table=dicts.replacement_table,
+                ignore_symbols=dicts.ignore_symbols,
+                auto_assign_default_speaker=True,
+            )
+            apply_moaning_rules(
+                job,
+                cond1_span_ids=[],
+                moaning_lexicon=dicts.moaning_lexicon,
+                replacement_table=dicts.replacement_table,
+                ignore_symbols=dicts.ignore_symbols,
+                dry_run=False,
+                allow_unresolved_speakers=(mode == "general_novel"),
+            )
+            state_holder["job"] = job
+            state_holder["records"] = []
+            ver = run_structural_verification(job)
+            return (
+                _job_to_table_rows(job),
+                ver.to_markdown(),
+                _speaker_dropdown_update(job),
+                _format_job_speakers_summary(job, preset_manager, spm),
+            )
+
+        nb_extract_btn.click(
+            _on_extract_novel,
+            inputs=[nb_novel_text, nb_project_name, nb_mode, nb_default_speaker, nb_narrator_speaker],
+            outputs=[nb_table, nb_status_md, nb_map_target_speaker, nb_speakers_summary_md],
+        )
+
+        def _on_apply_speaker_preset(target_speaker: str | None, preset_ref: str | None):
+            job: ScriptJob | None = state_holder.get("job")
+            if job is None:
+                return (
+                    gr.update(),
+                    "⚠️ 先に台本を読み込むか本文を抽出してください。",
+                    _format_job_speakers_summary(None, preset_manager, spm),
+                )
+            if not target_speaker or not target_speaker.strip():
+                return (
+                    gr.update(),
+                    "⚠️ 適用先の台本話者を選択してください。",
+                    _format_job_speakers_summary(job, preset_manager, spm),
+                )
+            resolved = resolve_unified_speaker_ref(
+                preset_ref,
+                preset_manager,
+                spm,
+                speaker_name=target_speaker.strip(),
+            )
+            if resolved is None:
+                return (
+                    gr.update(),
+                    "⚠️ 適用する設定プリセット／ベース音声を選択してください。",
+                    _format_job_speakers_summary(job, preset_manager, spm),
+                )
+            _, new_spec = resolved
+            job.speakers[target_speaker.strip()] = new_spec
+
+            # Recompute caption_registry preserving current moaning/exception flags
+            dicts = _get_dicts()
+            cond1_ids = [s.span_id for s in job.spans if s.is_moaning and s.kind in ("line", "thought")]
+            exc_ids = [
+                s.span_id
+                for s in job.spans
+                if (not s.is_moaning) and s.kind in ("line", "thought")
+            ]
+            apply_moaning_rules(
+                job,
+                cond1_span_ids=cond1_ids,
+                moaning_lexicon=dicts.moaning_lexicon,
+                exception_span_ids=exc_ids,
+                replacement_table=dicts.replacement_table,
+                ignore_symbols=dicts.ignore_symbols,
+                dry_run=False,
+                allow_unresolved_speakers=True,
+            )
+            state_holder["job"] = job
+            ver = run_structural_verification(job)
+            status = f"✅ 話者 **`{target_speaker.strip()}`** に設定を適用しました。\n\n" + ver.to_markdown()
+            return (
+                _job_to_table_rows(job),
+                status,
+                _format_job_speakers_summary(job, preset_manager, spm),
+            )
+
+        nb_apply_speaker_preset_btn.click(
+            _on_apply_speaker_preset,
+            inputs=[nb_map_target_speaker, nb_map_preset],
+            outputs=[nb_table, nb_status_md, nb_speakers_summary_md],
+        )
+
+        def _on_sync_table(table_data: Any):
+            job: ScriptJob | None = state_holder.get("job")
+            if job is None:
+                return (
+                    gr.update(),
+                    "先に台本を読み込むか本文を抽出してください。",
+                    gr.update(),
+                    gr.update(),
+                )
+            job, summary = _sync_table_into_job(
+                job, table_data, _get_dicts(), preset_manager, spm
+            )
+            state_holder["job"] = job
+            return (
+                _job_to_table_rows(job),
+                summary,
+                _speaker_dropdown_update(job),
+                _format_job_speakers_summary(job, preset_manager, spm),
+            )
+
+        nb_sync_btn.click(
+            _on_sync_table,
+            inputs=[nb_table],
+            outputs=[nb_table, nb_status_md, nb_map_target_speaker, nb_speakers_summary_md],
+        )
+
+        def _run_batch_common(
+            table_data: Any,
+            project_name: str,
+            fmt: AudioFormat,
+            force_chunks: set[int] | None,
+            progress: gr.Progress = gr.Progress(),
+        ):
+            job: ScriptJob | None = state_holder.get("job")
+            if job is None:
+                return None, None, None, gr.update(choices=[], value=None), "❌ 台本がありません。"
+            if project_name.strip():
+                job.project_name = project_name.strip()
+            job, _ = _sync_table_into_job(job, table_data, _get_dicts(), preset_manager, spm)
+            state_holder["job"] = job
+
+            def _cb(cur: int, total: int, msg: str) -> None:
+                progress((cur, total), desc=msg)
+
+            try:
+                res = run_script_batch(
+                    job=job,
+                    export_format=fmt,
+                    engine=engine,
+                    preset_manager=preset_manager,
+                    layout=layout,
+                    setting_preset_manager=spm,
+                    force_regenerate_chunks=force_chunks,
+                    progress_cb=_cb,
+                )
+                state_holder["records"] = res.records
+                chunk_choices = [
+                    (
+                        f"#{r.chunk_index:03d} [{r.speaker}{'/喘ぎ' if r.is_moaning else ''}] {r.synthesis_text[:28]}",
+                        str(r.wav_path),
                     )
-                    return f"✅ `{pid}` のキャプション・SeedをDriveへ保存しました。"
+                    for r in res.records
+                ]
+                status = (
+                    f"### ✅ 一括生成完了（合計 {res.total_duration_sec:.1f}秒 / 処理 {res.elapsed_sec:.1f}秒）\n"
+                    f"- **新規生成**: {res.generated_count} チャンク / **キャッシュ再利用**: {res.reused_count} チャンク\n"
+                    f"- **Drive保存先**: `{res.project_dir}`\n\n"
+                    f"{res.structural_report_md}"
+                )
+                return (
+                    str(res.merged_audio_path),
+                    str(res.merged_audio_path),
+                    str(res.zip_path),
+                    gr.update(
+                        choices=chunk_choices,
+                        value=chunk_choices[0][1] if chunk_choices else None,
+                    ),
+                    status,
+                )
+            except Exception as exc:
+                return None, None, None, gr.update(), f"### ❌ 生成エラー\n```\n{exc}\n```"
 
-                pm_save_btn.click(
-                    _on_save_preset,
-                    inputs=[pm_select, pm_normal_cap, pm_moan_cap, pm_seed],
-                    outputs=[pm_msg],
+        nb_run_btn.click(
+            lambda tbl, pname, fmt, progress=gr.Progress(): _run_batch_common(
+                tbl, pname, fmt, None, progress
+            ),
+            inputs=[nb_table, nb_project_name, nb_export_format],
+            outputs=[nb_merged_audio, nb_merged_dl, nb_zip_dl, nb_chunk_selector, nb_status_md],
+        )
+
+        nb_regen_btn.click(
+            lambda tbl, pname, fmt, idx, progress=gr.Progress(): _run_batch_common(
+                tbl, pname, fmt, {int(idx)}, progress
+            ),
+            inputs=[nb_table, nb_project_name, nb_export_format, nb_regen_chunk_idx],
+            outputs=[nb_merged_audio, nb_merged_dl, nb_zip_dl, nb_chunk_selector, nb_status_md],
+        )
+
+        nb_chunk_selector.change(
+            lambda path: path,
+            inputs=[nb_chunk_selector],
+            outputs=[nb_chunk_audio],
+        )
+
+        def _on_verify_content():
+            job: ScriptJob | None = state_holder.get("job")
+            records: list[ChunkAudioRecord] = state_holder.get("records") or []
+            if job is None or not records:
+                return "⚠️ 先に一括生成を実行してから内容照合を行ってください。"
+            rep = verify_batch_contents(
+                job=job,
+                records=records,
+                engine=engine,
+                preset_manager=preset_manager,
+                setting_preset_manager=spm,
+            )
+            return rep.to_markdown()
+
+        nb_verify_btn.click(_on_verify_content, outputs=[nb_verify_md])
+
+        # ================================================================
+        # EVENT HANDLERS — TAB 3 (SETTING PRESETS, VOICE PRESETS, DICTS, ENV)
+        # ================================================================
+        def _load_setting_preset_fields(setting_id: str | None):
+            styles = _style_choices()
+            default_style = styles[0] if styles else "通常"
+            if not setting_id:
+                base_id = _default_preset_id() or ""
+                base_p = preset_manager.resolve_speaker(base_id) if base_id else None
+                clip = preset_manager.get_preview_clip(base_id) if base_id else None
+                return (
+                    "",
+                    base_id,
+                    str(clip) if clip else None,
+                    base_p.normal_caption if base_p else DEFAULT_NORMAL_CAPTION,
+                    base_p.moaning_caption if base_p else DEFAULT_MOANING_CAPTION,
+                    "",
+                    "",
+                    default_style,
+                    True,
+                    base_p.default_seed if base_p else 42,
+                    base_p.truncation_factor if base_p else 0.85,
+                    base_p.duration_scale if base_p else 1.0,
+                    base_p.num_steps if base_p else 0,
+                    base_p.cfg_scale_text if base_p else 3.0,
+                    base_p.cfg_scale_caption if base_p else 3.0,
+                    base_p.cfg_scale_speaker if base_p else 5.0,
+                )
+            sp = spm.resolve_preset(setting_id)
+            if sp is None:
+                return (gr.update(),) * 16
+            valid_voice_ids = {v for _, v in _preset_choices()}
+            voice_val = (
+                sp.voice_preset_id
+                if (sp.voice_preset_id and sp.voice_preset_id in valid_voice_ids)
+                else ""
+            )
+            clip = preset_manager.get_preview_clip(voice_val) if voice_val else None
+            style_val = sp.style_name if sp.style_name in styles else default_style
+            return (
+                sp.display_name,
+                voice_val,
+                str(clip) if clip else None,
+                sp.normal_caption,
+                sp.moaning_caption,
+                sp.caption_override,
+                sp.notes,
+                style_val,
+                sp.apply_note_transforms,
+                sp.seed,
+                sp.truncation_factor,
+                sp.duration_scale,
+                sp.num_steps,
+                sp.cfg_scale_text,
+                sp.cfg_scale_caption,
+                sp.cfg_scale_speaker,
+            )
+
+        sp_select.change(
+            _load_setting_preset_fields,
+            inputs=[sp_select],
+            outputs=[
+                sp_display_name,
+                sp_voice_preset,
+                sp_preview,
+                sp_normal_cap,
+                sp_moan_cap,
+                sp_cap_override,
+                sp_notes,
+                sp_style,
+                sp_apply_note,
+                sp_seed,
+                sp_trunc,
+                sp_dur_scale,
+                sp_steps,
+                sp_cfg_text,
+                sp_cfg_cap,
+                sp_cfg_spk,
+            ],
+        )
+
+        sp_voice_preset.change(
+            _on_os_preset_change,
+            inputs=[sp_voice_preset],
+            outputs=[sp_preview],
+        )
+
+        def _on_sp_copy_base_defaults(voice_pid: str | None):
+            if not voice_pid:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    "⚠️ ベース音声プリセットを選択してください。",
+                )
+            vp = preset_manager.resolve_speaker(voice_pid)
+            if vp is None:
+                return (
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    f"⚠️ ベース音声 `{voice_pid}` が見つかりません。",
+                )
+            return (
+                vp.normal_caption,
+                vp.moaning_caption,
+                vp.default_seed,
+                vp.truncation_factor,
+                vp.duration_scale,
+                vp.num_steps,
+                vp.cfg_scale_text,
+                vp.cfg_scale_caption,
+                vp.cfg_scale_speaker,
+                f"📋 ベース音声 **`{vp.display_name}`** のテンプレート既定値を取り込みました。",
+            )
+
+        sp_copy_base_btn.click(
+            _on_sp_copy_base_defaults,
+            inputs=[sp_voice_preset],
+            outputs=[
+                sp_normal_cap,
+                sp_moan_cap,
+                sp_seed,
+                sp_trunc,
+                sp_dur_scale,
+                sp_steps,
+                sp_cfg_text,
+                sp_cfg_cap,
+                sp_cfg_spk,
+                sp_msg,
+            ],
+        )
+
+        def _save_sp_impl(
+            selected_id: str | None,
+            display_name: str,
+            voice_pid: str | None,
+            normal_cap: str,
+            moan_cap: str,
+            cap_over: str,
+            notes: str,
+            style: str,
+            apply_note: bool,
+            seed: float,
+            trunc: float,
+            dur_scale: float,
+            steps: float,
+            cfg_t: float,
+            cfg_c: float,
+            cfg_s: float,
+            *,
+            force_new: bool,
+        ):
+            try:
+                saved, created = spm.upsert_preset(
+                    display_name=display_name,
+                    voice_preset_id=voice_pid or None,
+                    style_name=style,
+                    apply_note_transforms=bool(apply_note),
+                    normal_caption=normal_cap,
+                    moaning_caption=moan_cap,
+                    caption_override=cap_over or "",
+                    seed=int(seed),
+                    truncation_factor=float(trunc),
+                    duration_scale=float(dur_scale),
+                    num_steps=max(0, int(steps or 0)),
+                    cfg_scale_text=float(cfg_t),
+                    cfg_scale_caption=float(cfg_c),
+                    cfg_scale_speaker=float(cfg_s),
+                    notes=notes or "",
+                    setting_id=None if force_new else (selected_id or None),
+                    overwrite_same_name=not force_new,
+                    voice_preset_manager=preset_manager,
+                )
+                label = "新規作成" if created else "上書き保存"
+                sp_choices = _sp_manage_choices()
+                os_choices = _os_setting_choices()
+                uni_choices = _unified_choices()
+                return (
+                    _header_md(),
+                    f"✅ 設定プリセット **`{saved.display_name}`** を{label}しました（`{saved.setting_id}.json`）。",
+                    gr.update(choices=sp_choices, value=saved.setting_id),
+                    gr.update(choices=os_choices),
+                    gr.update(choices=uni_choices),
+                    gr.update(choices=uni_choices),
+                    gr.update(choices=uni_choices),
+                )
+            except Exception as exc:
+                return (
+                    gr.update(),
+                    f"❌ 保存エラー: {exc}",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
                 )
 
-                def _on_add_preset(game: str, spk: str, files: list[str] | None):
-                    try:
-                        created = preset_manager.create_custom_preset(
-                            speaker_name=spk,
-                            game_title=game,
-                            audio_files=files or [],
-                        )
-                        choices = _preset_choices()
-                        return (
-                            f"✅ 新規プリセット `{created.display_name}` を追加しました。",
-                            gr.update(choices=choices, value=created.preset_id),
-                            gr.update(choices=choices, value=created.preset_id),
-                            gr.update(choices=choices),
-                            gr.update(choices=choices),
-                        )
-                    except Exception as exc:
-                        return (
-                            f"❌ 追加エラー: {exc}",
-                            gr.update(),
-                            gr.update(),
-                            gr.update(),
-                            gr.update(),
-                        )
+        def _on_sp_save(
+            selected_id: str | None,
+            display_name: str,
+            voice_pid: str | None,
+            normal_cap: str,
+            moan_cap: str,
+            cap_over: str,
+            notes: str,
+            style: str,
+            apply_note: bool,
+            seed: float,
+            trunc: float,
+            dur_scale: float,
+            steps: float,
+            cfg_t: float,
+            cfg_c: float,
+            cfg_s: float,
+        ):
+            return _save_sp_impl(
+                selected_id,
+                display_name,
+                voice_pid,
+                normal_cap,
+                moan_cap,
+                cap_over,
+                notes,
+                style,
+                apply_note,
+                seed,
+                trunc,
+                dur_scale,
+                steps,
+                cfg_t,
+                cfg_c,
+                cfg_s,
+                force_new=False,
+            )
 
-                new_add_btn.click(
-                    _on_add_preset,
-                    inputs=[new_game, new_speaker, new_files],
-                    outputs=[new_add_msg, pm_select, os_preset, nb_default_speaker, nb_narrator_speaker],
+        def _on_sp_clone(
+            selected_id: str | None,
+            display_name: str,
+            voice_pid: str | None,
+            normal_cap: str,
+            moan_cap: str,
+            cap_over: str,
+            notes: str,
+            style: str,
+            apply_note: bool,
+            seed: float,
+            trunc: float,
+            dur_scale: float,
+            steps: float,
+            cfg_t: float,
+            cfg_c: float,
+            cfg_s: float,
+        ):
+            return _save_sp_impl(
+                selected_id,
+                display_name,
+                voice_pid,
+                normal_cap,
+                moan_cap,
+                cap_over,
+                notes,
+                style,
+                apply_note,
+                seed,
+                trunc,
+                dur_scale,
+                steps,
+                cfg_t,
+                cfg_c,
+                cfg_s,
+                force_new=True,
+            )
+
+        sp_form_inputs = [
+            sp_select,
+            sp_display_name,
+            sp_voice_preset,
+            sp_normal_cap,
+            sp_moan_cap,
+            sp_cap_override,
+            sp_notes,
+            sp_style,
+            sp_apply_note,
+            sp_seed,
+            sp_trunc,
+            sp_dur_scale,
+            sp_steps,
+            sp_cfg_text,
+            sp_cfg_cap,
+            sp_cfg_spk,
+        ]
+        sp_sync_outputs = [
+            header_md,
+            sp_msg,
+            sp_select,
+            os_setting_preset,
+            nb_default_speaker,
+            nb_narrator_speaker,
+            nb_map_preset,
+        ]
+
+        sp_save_btn.click(_on_sp_save, inputs=sp_form_inputs, outputs=sp_sync_outputs)
+        sp_clone_btn.click(_on_sp_clone, inputs=sp_form_inputs, outputs=sp_sync_outputs)
+
+        def _on_sp_delete(selected_id: str | None):
+            if not selected_id:
+                return (
+                    gr.update(),
+                    "⚠️ 削除する設定プリセットを選択してください。",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+            deleted = spm.delete_preset(selected_id)
+            if not deleted:
+                return (
+                    gr.update(),
+                    f"⚠️ 設定プリセット `{selected_id}` は存在しません。",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+            sp_choices = _sp_manage_choices()
+            os_choices = _os_setting_choices()
+            uni_choices = _unified_choices()
+            next_sp = _default_sp_manage_id()
+            return (
+                _header_md(),
+                f"🗑️ 設定プリセット `{selected_id}` を削除しました。",
+                gr.update(choices=sp_choices, value=next_sp),
+                gr.update(choices=os_choices, value=""),
+                gr.update(choices=uni_choices),
+                gr.update(choices=uni_choices),
+                gr.update(choices=uni_choices),
+            )
+
+        sp_delete_btn.click(_on_sp_delete, inputs=[sp_select], outputs=sp_sync_outputs)
+
+        # Base Voice Preset management handlers
+        def _load_preset_fields(pid: str | None):
+            if not pid:
+                return None, "", "", 42, 0.85, 1.0, 0, 3.0, 3.0, 5.0
+            p = preset_manager.get_preset(pid)
+            clip = preset_manager.get_preview_clip(pid)
+            return (
+                str(clip) if clip else None,
+                p.normal_caption,
+                p.moaning_caption,
+                p.default_seed,
+                p.truncation_factor,
+                p.duration_scale,
+                p.num_steps,
+                p.cfg_scale_text,
+                p.cfg_scale_caption,
+                p.cfg_scale_speaker,
+            )
+
+        pm_select.change(
+            _load_preset_fields,
+            inputs=[pm_select],
+            outputs=[
+                pm_preview,
+                pm_normal_cap,
+                pm_moan_cap,
+                pm_seed,
+                pm_trunc,
+                pm_dur_scale,
+                pm_steps,
+                pm_cfg_text,
+                pm_cfg_cap,
+                pm_cfg_spk,
+            ],
+        )
+
+        def _on_save_preset(
+            pid: str | None,
+            ncap: str,
+            mcap: str,
+            seed_v: float,
+            trunc: float,
+            dur_scale: float,
+            steps: float,
+            cfg_t: float,
+            cfg_c: float,
+            cfg_s: float,
+        ):
+            if not pid:
+                return "⚠️ ベース音声プリセットを選択してください。"
+            preset_manager.update_preset(
+                pid,
+                normal_caption=ncap,
+                moaning_caption=mcap,
+                default_seed=int(seed_v),
+                truncation_factor=float(trunc),
+                duration_scale=float(dur_scale),
+                num_steps=max(0, int(steps or 0)),
+                cfg_scale_text=float(cfg_t),
+                cfg_scale_caption=float(cfg_c),
+                cfg_scale_speaker=float(cfg_s),
+            )
+            return f"✅ ベース音声プリセット `{pid}` のテンプレート設定をDriveへ保存しました。"
+
+        pm_save_btn.click(
+            _on_save_preset,
+            inputs=[
+                pm_select,
+                pm_normal_cap,
+                pm_moan_cap,
+                pm_seed,
+                pm_trunc,
+                pm_dur_scale,
+                pm_steps,
+                pm_cfg_text,
+                pm_cfg_cap,
+                pm_cfg_spk,
+            ],
+            outputs=[pm_msg],
+        )
+
+        def _on_create_setting_from_voice(pid: str | None):
+            if not pid:
+                return (
+                    gr.update(),
+                    "⚠️ ベース音声プリセットを選択してください。",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+            vp = preset_manager.get_preset(pid)
+            created = spm.create_from_voice_preset(vp)
+            sp_choices = _sp_manage_choices()
+            os_choices = _os_setting_choices()
+            uni_choices = _unified_choices()
+            return (
+                _header_md(),
+                f"✨ ベース音声 `{vp.display_name}` から設定プリセット **`{created.display_name}`** を作成しました。上の「設定プリセット管理」で編集できます。",
+                gr.update(choices=sp_choices, value=created.setting_id),
+                gr.update(choices=os_choices),
+                gr.update(choices=uni_choices),
+                gr.update(choices=uni_choices),
+                gr.update(choices=uni_choices),
+            )
+
+        pm_create_setting_btn.click(
+            _on_create_setting_from_voice,
+            inputs=[pm_select],
+            outputs=[
+                header_md,
+                pm_msg,
+                sp_select,
+                os_setting_preset,
+                nb_default_speaker,
+                nb_narrator_speaker,
+                nb_map_preset,
+            ],
+        )
+
+        def _on_add_preset(game: str, spk: str, files: list[str] | None):
+            try:
+                created = preset_manager.create_custom_preset(
+                    speaker_name=spk,
+                    game_title=game,
+                    audio_files=files or [],
+                )
+                choices = _preset_choices()
+                sp_v_choices = _sp_voice_choices()
+                uni_choices = _unified_choices()
+                return (
+                    _header_md(),
+                    f"✅ 新規ベース音声プリセット `{created.display_name}` を追加しました。",
+                    gr.update(choices=choices, value=created.preset_id),
+                    gr.update(choices=choices, value=created.preset_id),
+                    gr.update(choices=sp_v_choices),
+                    gr.update(choices=uni_choices),
+                    gr.update(choices=uni_choices),
+                    gr.update(choices=uni_choices),
+                )
+            except Exception as exc:
+                return (
+                    gr.update(),
+                    f"❌ 追加エラー: {exc}",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
                 )
 
-                def _on_save_dicts(rep_txt: str, lex_txt: str, sym_txt: str):
-                    try:
-                        rep = yaml.safe_load(rep_txt) or {}
-                        lex = yaml.safe_load(lex_txt) or {}
-                        sym = yaml.safe_load(sym_txt) or {}
-                        cur = _get_dicts()
-                        updated = UserDictionaries(
-                            replacement_table=dict(rep.get("replacements") or {}),
-                            moaning_lexicon=[str(x) for x in (lex.get("terms") or []) if str(x).strip()],
-                            ignore_symbols=[str(x) for x in (sym.get("symbols") or []) if str(x)],
-                            caption_presets=cur.caption_presets,
-                        )
-                        save_user_dictionaries(layout.config, updated)
-                        dicts_holder["dicts"] = updated
-                        return "✅ R18辞書をGoogle Driveへ保存しました。"
-                    except Exception as exc:
-                        return f"❌ YAML構文エラー: {exc}"
+        new_add_btn.click(
+            _on_add_preset,
+            inputs=[new_game, new_speaker, new_files],
+            outputs=[
+                header_md,
+                new_add_msg,
+                pm_select,
+                os_preset,
+                sp_voice_preset,
+                nb_default_speaker,
+                nb_narrator_speaker,
+                nb_map_preset,
+            ],
+        )
 
-                dict_save_btn.click(
-                    _on_save_dicts,
-                    inputs=[dict_rep_yaml, dict_lex_yaml, dict_sym_yaml],
-                    outputs=[dict_save_msg],
+        def _on_save_dicts(rep_txt: str, lex_txt: str, sym_txt: str):
+            try:
+                rep = yaml.safe_load(rep_txt) or {}
+                lex = yaml.safe_load(lex_txt) or {}
+                sym = yaml.safe_load(sym_txt) or {}
+                cur = _get_dicts()
+                updated = UserDictionaries(
+                    replacement_table=dict(rep.get("replacements") or {}),
+                    moaning_lexicon=[str(x) for x in (lex.get("terms") or []) if str(x).strip()],
+                    ignore_symbols=[str(x) for x in (sym.get("symbols") or []) if str(x)],
+                    caption_presets=cur.caption_presets,
                 )
+                save_user_dictionaries(layout.config, updated)
+                dicts_holder["dicts"] = updated
+                return "✅ R18辞書をGoogle Driveへ保存しました。"
+            except Exception as exc:
+                return f"❌ YAML構文エラー: {exc}"
 
-                def _on_switch_profile(choice: str):
-                    try:
-                        engine.switch_profile(choice)
-                        return (
-                            _header_md(),
-                            engine.status_markdown(),
-                            f"✅ モデルを `{engine.profile.label}` へ切り替えました。",
-                        )
-                    except Exception as exc:
-                        return gr.update(), gr.update(), f"❌ モデル切替エラー: {exc}"
+        dict_save_btn.click(
+            _on_save_dicts,
+            inputs=[dict_rep_yaml, dict_lex_yaml, dict_sym_yaml],
+            outputs=[dict_save_msg],
+        )
 
-                env_switch_btn.click(
-                    _on_switch_profile,
-                    inputs=[env_profile_dd],
-                    outputs=[header_md, env_status_md, env_action_msg],
+        def _on_switch_profile(choice: str):
+            try:
+                engine.switch_profile(choice)
+                return (
+                    _header_md(),
+                    engine.status_markdown(),
+                    f"✅ モデルを `{engine.profile.label}` へ切り替えました。",
                 )
+            except Exception as exc:
+                return gr.update(), gr.update(), f"❌ モデル切替エラー: {exc}"
 
-                def _on_warmup_latents(progress: gr.Progress = gr.Progress()):
-                    presets = preset_manager.list_presets()
-                    if not presets:
-                        return "⚠️ プリセットが登録されていません。"
-                    built = 0
-                    cached = 0
-                    for idx, p in enumerate(presets, start=1):
-                        progress((idx, len(presets)), desc=f"潜在キャッシュ確認: {p.display_name}")
-                        if preset_manager.has_valid_latent(p.preset_id, engine.codec_repo):
-                            cached += 1
-                        else:
-                            preset_manager.ensure_latent(p.preset_id, engine)
-                            built += 1
-                    return f"✅ 完了：新規キャッシュ生成 {built} 件 / 既存再利用 {cached} 件（全 {len(presets)} キャラ）"
+        env_switch_btn.click(
+            _on_switch_profile,
+            inputs=[env_profile_dd],
+            outputs=[header_md, env_status_md, env_action_msg],
+        )
 
-                env_warmup_btn.click(_on_warmup_latents, outputs=[env_action_msg])
+        def _on_warmup_latents(progress: gr.Progress = gr.Progress()):
+            presets = preset_manager.list_presets()
+            if not presets:
+                return "⚠️ ベース音声プリセットが登録されていません。"
+            built = 0
+            cached = 0
+            for idx, p in enumerate(presets, start=1):
+                progress((idx, len(presets)), desc=f"潜在キャッシュ確認: {p.display_name}")
+                if preset_manager.has_valid_latent(p.preset_id, engine.codec_repo):
+                    cached += 1
+                else:
+                    preset_manager.ensure_latent(p.preset_id, engine)
+                    built += 1
+            return f"✅ 完了：新規キャッシュ生成 {built} 件 / 既存再利用 {cached} 件（全 {len(presets)} キャラ）"
 
-                # Initialize first preset fields on page load
-                demo.load(
-                    _load_preset_fields,
-                    inputs=[pm_select],
-                    outputs=[pm_preview, pm_normal_cap, pm_moan_cap, pm_seed],
-                )
+        env_warmup_btn.click(_on_warmup_latents, outputs=[env_action_msg])
 
-                def _on_reload_presets():
-                    preset_manager.reload()
-                    choices = _preset_choices()
-                    first_id = choices[0][1] if choices else None
-                    preview_clip = (
-                        str(preset_manager.get_preview_clip(first_id))
-                        if first_id and preset_manager.get_preview_clip(first_id)
-                        else None
-                    )
-                    return (
-                        _header_md(),
-                        gr.update(choices=choices, value=first_id),
-                        preview_clip,
-                        gr.update(choices=choices, value=first_id),
-                        gr.update(choices=choices, value=first_id),
-                        gr.update(choices=choices, value=first_id),
-                    )
+        # Initialize Tab 3 editors on page load
+        demo.load(
+            _load_setting_preset_fields,
+            inputs=[sp_select],
+            outputs=[
+                sp_display_name,
+                sp_voice_preset,
+                sp_preview,
+                sp_normal_cap,
+                sp_moan_cap,
+                sp_cap_override,
+                sp_notes,
+                sp_style,
+                sp_apply_note,
+                sp_seed,
+                sp_trunc,
+                sp_dur_scale,
+                sp_steps,
+                sp_cfg_text,
+                sp_cfg_cap,
+                sp_cfg_spk,
+            ],
+        )
+        demo.load(
+            _load_preset_fields,
+            inputs=[pm_select],
+            outputs=[
+                pm_preview,
+                pm_normal_cap,
+                pm_moan_cap,
+                pm_seed,
+                pm_trunc,
+                pm_dur_scale,
+                pm_steps,
+                pm_cfg_text,
+                pm_cfg_cap,
+                pm_cfg_spk,
+            ],
+        )
 
-                os_reload_presets_btn.click(
-                    _on_reload_presets,
-                    outputs=[
-                        header_md,
-                        os_preset,
-                        os_preview_audio,
-                        nb_default_speaker,
-                        nb_narrator_speaker,
-                        pm_select,
-                    ],
-                )
+        def _on_reload_presets():
+            preset_manager.reload()
+            spm.reload()
+            voice_choices = _preset_choices()
+            first_voice_id = voice_choices[0][1] if voice_choices else None
+            preview_clip = (
+                str(preset_manager.get_preview_clip(first_voice_id))
+                if first_voice_id and preset_manager.get_preview_clip(first_voice_id)
+                else None
+            )
+            os_sp_choices = _os_setting_choices()
+            sp_m_choices = _sp_manage_choices()
+            sp_v_choices = _sp_voice_choices()
+            uni_choices = _unified_choices()
+            first_uni = uni_choices[0][1] if uni_choices else None
+            return (
+                _header_md(),
+                gr.update(choices=os_sp_choices, value=""),
+                _setting_summary_md(None),
+                gr.update(choices=voice_choices, value=first_voice_id),
+                preview_clip,
+                gr.update(choices=uni_choices, value=first_uni),
+                gr.update(choices=uni_choices, value=first_uni),
+                gr.update(choices=uni_choices, value=first_uni),
+                gr.update(choices=sp_m_choices, value=_default_sp_manage_id()),
+                gr.update(choices=sp_v_choices, value=first_voice_id or ""),
+                gr.update(choices=voice_choices, value=first_voice_id),
+            )
+
+        reload_outputs = [
+            header_md,
+            os_setting_preset,
+            os_setting_summary,
+            os_preset,
+            os_preview_audio,
+            nb_default_speaker,
+            nb_narrator_speaker,
+            nb_map_preset,
+            sp_select,
+            sp_voice_preset,
+            pm_select,
+        ]
+        os_reload_presets_btn.click(_on_reload_presets, outputs=reload_outputs)
+        sp_reload_btn.click(_on_reload_presets, outputs=reload_outputs)
 
     return demo
 
@@ -969,6 +2263,7 @@ def build_allowed_paths(layout: DriveLayout, raw_drive_root: str | Path | None =
     candidates: list[Path] = [
         layout.root,
         layout.presets,
+        layout.setting_presets,
         layout.outputs,
         layout.projects,
     ]
@@ -976,6 +2271,7 @@ def build_allowed_paths(layout: DriveLayout, raw_drive_root: str | Path | None =
         raw_p = Path(raw_drive_root).expanduser()
         candidates.append(raw_p)
         candidates.append(raw_p / "presets")
+        candidates.append(raw_p / "setting_presets")
         candidates.append(raw_p / "outputs")
 
     seen: set[str] = set()
@@ -1004,6 +2300,7 @@ def main(argv: list[str] | None = None) -> None:
     layout = ensure_layout(args.drive_root, template_dir=_template_dir_default())
     configure_environment_caches(layout)
     preset_manager = PresetManager(layout.presets)
+    setting_preset_manager = SettingPresetManager(layout.setting_presets)
 
     if args.mock:
         engine: BaseTTSEngine = MockTTSEngine(profile_choice=args.profile)
@@ -1023,7 +2320,12 @@ def main(argv: list[str] | None = None) -> None:
         print(f"   Password : {passwd}")
         print("=" * 64, flush=True)
 
-    app = build_studio_app(layout=layout, engine=engine, preset_manager=preset_manager)
+    app = build_studio_app(
+        layout=layout,
+        engine=engine,
+        preset_manager=preset_manager,
+        setting_preset_manager=setting_preset_manager,
+    )
     allowed_paths = build_allowed_paths(layout, raw_drive_root=args.drive_root)
     launch_kwargs: dict[str, Any] = {
         "server_name": args.server_name,

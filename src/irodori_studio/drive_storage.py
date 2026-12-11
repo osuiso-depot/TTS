@@ -22,6 +22,7 @@ class DriveLayout:
     hf_cache: Path
     env_cache: Path
     presets: Path
+    setting_presets: Path
     config: Path
     projects: Path
     outputs: Path
@@ -37,6 +38,7 @@ class DriveLayout:
             hf_cache=base / "hf_cache",
             env_cache=base / "env_cache",
             presets=base / "presets",
+            setting_presets=base / "setting_presets",
             config=base / "config",
             projects=base / "projects",
             outputs=outputs,
@@ -57,6 +59,7 @@ def ensure_layout(
         layout.hf_cache,
         layout.env_cache,
         layout.presets,
+        layout.setting_presets,
         layout.config,
         layout.projects,
         layout.outputs,
@@ -138,12 +141,74 @@ class UserDictionaries:
                 "moaning_caption_templates": {
                     "common": "若い女性の声。息を乱し、熱っぽく潤んだ響きで、快感に声を震わせながら喘ぐように話す。",
                     "husky": "若い女性の声。中くらいからやや低め。掠れた息づかいが混じり、震える声で、抑えきれない喘ぎを漏らすように話す。",
+                    "oho_mature": "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。",
                 },
                 "oneshot_style_presets": {
-                    "通常": {"mode": "normal", "prefix_emoji": "", "suffix_emoji": "", "caption_override": ""},
-                    "喘ぎ（パターンC）": {"mode": "moaning", "prefix_emoji": "🥵", "suffix_emoji": "🥵", "caption_override": ""},
+                    "通常": {
+                        "mode": "normal",
+                        "pattern_mode": "normal",
+                        "prefix_emoji": "",
+                        "suffix_emoji": "",
+                        "caption_override": "",
+                        "recommended_params": {
+                            "apply_note_transforms": True,
+                            "truncation_factor": 0.85,
+                            "duration_scale": 1.0,
+                            "cfg_scale_text": 3.0,
+                            "cfg_scale_caption": 3.0,
+                            "cfg_scale_speaker": 5.0,
+                        },
+                    },
+                    "喘ぎ（パターンC）": {
+                        "mode": "moaning",
+                        "pattern_mode": "moaning_c",
+                        "prefix_emoji": "🥵",
+                        "suffix_emoji": "🥵",
+                        "caption_override": "",
+                        "recommended_params": {
+                            "apply_note_transforms": True,
+                            "truncation_factor": 0.85,
+                            "duration_scale": 1.0,
+                            "cfg_scale_text": 3.0,
+                            "cfg_scale_caption": 3.0,
+                            "cfg_scale_speaker": 5.0,
+                        },
+                    },
+                    "おほ声（ハイブリッドE型）": {
+                        "mode": "oho",
+                        "pattern_mode": "oho_hybrid",
+                        "preserve_expressive_marks": True,
+                        "prefix_emoji": "💥🥵",
+                        "suffix_emoji": "💥🥵",
+                        "caption_override": "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。",
+                        "recommended_params": {
+                            "apply_note_transforms": True,
+                            "truncation_factor": 0.95,
+                            "duration_scale": 1.0,
+                            "cfg_scale_text": 3.0,
+                            "cfg_scale_caption": 7.0,
+                            "cfg_scale_speaker": 5.0,
+                        },
+                    },
+                    "おほ声（高音キャラ補正）": {
+                        "mode": "oho",
+                        "pattern_mode": "oho_hybrid",
+                        "preserve_expressive_marks": True,
+                        "prefix_emoji": "💥🥵",
+                        "suffix_emoji": "💥🥵",
+                        "caption_override": "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。",
+                        "recommended_params": {
+                            "apply_note_transforms": True,
+                            "truncation_factor": 0.98,
+                            "duration_scale": 1.05,
+                            "cfg_scale_text": 3.0,
+                            "cfg_scale_caption": 9.5,
+                            "cfg_scale_speaker": 3.5,
+                        },
+                    },
                     "囁き（耳元）": {
                         "mode": "normal",
+                        "pattern_mode": "normal",
                         "prefix_emoji": "👂",
                         "suffix_emoji": "",
                         "caption_override": "若い女性の声。耳元でささやくような、近い距離感の吐息混じりの声で話す。",
@@ -185,9 +250,24 @@ def load_user_dictionaries(config_dir: str | Path) -> UserDictionaries:
         symbols = list(defaults.ignore_symbols)
 
     cap_data = _read_yaml_safe(cdir / "caption_presets.yaml")
-    captions = dict(defaults.caption_presets)
+    captions: dict[str, Any] = {
+        k: (dict(v) if isinstance(v, dict) else v)
+        for k, v in defaults.caption_presets.items()
+    }
     if cap_data:
-        captions.update(cap_data)
+        for k, v in cap_data.items():
+            if k in ("oneshot_style_presets", "moaning_caption_templates") and isinstance(v, dict):
+                merged = dict(captions.get(k) or {})
+                for sub_k, sub_v in v.items():
+                    if isinstance(sub_v, dict) and isinstance(merged.get(sub_k), dict):
+                        merged_sub = dict(merged[sub_k])
+                        merged_sub.update(sub_v)
+                        merged[sub_k] = merged_sub
+                    else:
+                        merged[sub_k] = sub_v
+                captions[k] = merged
+            else:
+                captions[k] = v
 
     return UserDictionaries(
         replacement_table=replacements,
@@ -245,19 +325,41 @@ def compute_chunk_cache_key(
     truncation_factor: float | None,
     checkpoint: str,
     ref_fingerprint: str = "",
+    duration_scale: float = 1.0,
+    num_steps: int | None = None,
+    cfg_scale_text: float = 3.0,
+    cfg_scale_caption: float = 3.0,
+    cfg_scale_speaker: float = 5.0,
 ) -> str:
     """Deterministic cache key for idempotent chunk generation (note Section 7)."""
-    payload = "|".join(
-        [
-            checkpoint,
-            speaker,
-            ref_fingerprint,
-            caption,
-            str(seed),
-            "" if truncation_factor is None else f"{truncation_factor:.4f}",
-            text,
-        ]
+    parts = [
+        checkpoint,
+        speaker,
+        ref_fingerprint,
+        caption,
+        str(seed),
+        "" if truncation_factor is None else f"{truncation_factor:.4f}",
+        text,
+    ]
+    effective_steps = int(num_steps) if (num_steps is not None and int(num_steps) > 0) else None
+    has_custom_synth = (
+        abs(float(duration_scale) - 1.0) > 1e-6
+        or effective_steps is not None
+        or abs(float(cfg_scale_text) - 3.0) > 1e-6
+        or abs(float(cfg_scale_caption) - 3.0) > 1e-6
+        or abs(float(cfg_scale_speaker) - 5.0) > 1e-6
     )
+    if has_custom_synth:
+        parts.extend(
+            [
+                f"dur={float(duration_scale):.4f}",
+                f"steps={'' if effective_steps is None else effective_steps}",
+                f"cfgt={float(cfg_scale_text):.4f}",
+                f"cfgc={float(cfg_scale_caption):.4f}",
+                f"cfgs={float(cfg_scale_speaker):.4f}",
+            ]
+        )
+    payload = "|".join(parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
 
 

@@ -9,32 +9,43 @@ from pathlib import Path
 
 from ..drive_storage import load_user_dictionaries
 from ..preset_manager import PresetManager
+from ..setting_preset_manager import SettingPresetManager, voice_preset_to_speaker_spec
 from .extractor import extract_novel_to_job, rebuild_chunks_from_spans
 from .moaning_rules import apply_moaning_rules
 from .schema import ScriptJob, SpeakerSpec
 from .verifier import run_structural_verification
 
 
-def _load_speakers_from_presets(presets_dir: Path | None) -> dict[str, SpeakerSpec]:
-    if presets_dir is None or not presets_dir.is_dir():
-        return {}
-    pm = PresetManager(presets_dir)
+def _load_speakers_from_presets(
+    presets_dir: Path | None,
+    setting_presets_dir: Path | None = None,
+) -> dict[str, SpeakerSpec]:
     specs: dict[str, SpeakerSpec] = {}
-    for p in pm.list_presets():
-        specs[p.display_name] = SpeakerSpec(
-            name=p.display_name,
-            preset_id=p.preset_id,
-            normal_caption=p.normal_caption,
-            moaning_caption=p.moaning_caption,
-            default_seed=p.default_seed,
-        )
+    pm: PresetManager | None = None
+    if presets_dir is not None and presets_dir.is_dir():
+        pm = PresetManager(presets_dir)
+        for p in pm.list_presets():
+            specs[p.display_name] = voice_preset_to_speaker_spec(p)
+
+    sp_dir = setting_presets_dir
+    if sp_dir is None and presets_dir is not None:
+        sibling = presets_dir.parent / "setting_presets"
+        if sibling.is_dir():
+            sp_dir = sibling
+    if sp_dir is not None and sp_dir.is_dir():
+        spm = SettingPresetManager(sp_dir)
+        for sp in spm.list_presets():
+            specs[sp.display_name] = spm.to_speaker_spec(sp, pm)
     return specs
 
 
 def _cmd_extract(args: argparse.Namespace) -> int:
     novel_text = Path(args.novel).read_text(encoding="utf-8")
     dicts = load_user_dictionaries(args.config_dir) if args.config_dir else None
-    speakers = _load_speakers_from_presets(Path(args.presets_dir) if args.presets_dir else None)
+    speakers = _load_speakers_from_presets(
+        Path(args.presets_dir) if args.presets_dir else None,
+        Path(args.setting_presets_dir) if args.setting_presets_dir else None,
+    )
 
     mode = "general_novel" if args.include_narration else "r18_strict"
     job = extract_novel_to_job(
@@ -151,6 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--project-name", default=None)
     p_ext.add_argument("--config-dir", default=None)
     p_ext.add_argument("--presets-dir", default=None)
+    p_ext.add_argument("--setting-presets-dir", default=None)
     p_ext.add_argument("--default-speaker", default="")
     p_ext.add_argument("--narrator-speaker", default=None)
     p_ext.add_argument("--include-narration", action="store_true")

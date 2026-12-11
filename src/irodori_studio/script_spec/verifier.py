@@ -10,6 +10,7 @@ from typing import Any
 
 from ..audio_io import ChunkAudioRecord, compute_pcm_sha256
 from ..preset_manager import PresetManager
+from ..setting_preset_manager import SettingPresetManager
 from ..tts_engine import BaseTTSEngine, SynthesizeParams
 from .schema import ScriptJob
 from .transforms import find_unregistered_censored_chars
@@ -216,11 +217,13 @@ def run_content_verification(
     *,
     engine: BaseTTSEngine,
     preset_manager: PresetManager,
+    setting_preset_manager: SettingPresetManager | None = None,
     extra_chunk_indices: list[int] | None = None,
 ) -> ContentVerificationReport:
     """Section 8 full verification: structural + independent sample hash regen + adjacent dup check."""
     structural = run_structural_verification(job)
     samples = select_content_verification_samples(records, extra_chunk_indices=extra_chunk_indices)
+    chunk_by_index = {c.chunk_index: c for c in job.chunks}
 
     checked: list[SampleHashCheck] = []
     bad_chunks_by_speaker: dict[str, list[int]] = {}
@@ -228,10 +231,30 @@ def run_content_verification(
     with tempfile.TemporaryDirectory(prefix="irodori_verify_") as tmpdir:
         tmp = Path(tmpdir)
         for rec in samples:
-            preset = preset_manager.resolve_speaker(rec.speaker)
             spec = job.speakers.get(rec.speaker)
-            if preset is None and spec and spec.preset_id:
-                preset = preset_manager.resolve_speaker(spec.preset_id)
+            fallback_spec = None
+            if spec is None and setting_preset_manager is not None:
+                sp_match = setting_preset_manager.resolve_preset(rec.speaker)
+                if sp_match is not None:
+                    fallback_spec = setting_preset_manager.to_speaker_spec(
+                        sp_match, preset_manager, speaker_name=rec.speaker
+                    )
+            effective_spec = spec or fallback_spec
+
+            preset = None
+            if effective_spec is not None and effective_spec.preset_id:
+                preset = preset_manager.resolve_speaker(effective_spec.preset_id)
+            if (
+                preset is None
+                and effective_spec is not None
+                and effective_spec.setting_preset_id
+                and setting_preset_manager is not None
+            ):
+                sp_obj = setting_preset_manager.resolve_preset(effective_spec.setting_preset_id)
+                if sp_obj and sp_obj.voice_preset_id:
+                    preset = preset_manager.resolve_speaker(sp_obj.voice_preset_id)
+            if preset is None:
+                preset = preset_manager.resolve_speaker(rec.speaker)
 
             ref_latent = None
             ref_wavs = None
@@ -240,6 +263,31 @@ def run_content_verification(
                     ref_latent = preset_manager.ensure_latent(preset.preset_id, engine)
                 except Exception:
                     ref_wavs = preset_manager.get_clip_paths(preset.preset_id)
+
+            matched_chunk = chunk_by_index.get(rec.chunk_index)
+            if matched_chunk is not None:
+                opts = job.resolve_chunk_synth_options(matched_chunk, fallback_spec=fallback_spec)
+                trunc = opts.truncation_factor
+                dur_scale = opts.duration_scale
+                num_steps = opts.num_steps
+                cfg_text = opts.cfg_scale_text
+                cfg_cap = opts.cfg_scale_caption
+                cfg_spk = opts.cfg_scale_speaker
+            else:
+                trunc = (
+                    effective_spec.truncation_factor
+                    if (effective_spec is not None and effective_spec.truncation_factor is not None)
+                    else job.truncation_factor
+                )
+                dur_scale = float(effective_spec.duration_scale) if effective_spec is not None else 1.0
+                num_steps = (
+                    int(effective_spec.num_steps)
+                    if (effective_spec is not None and effective_spec.num_steps and effective_spec.num_steps > 0)
+                    else None
+                )
+                cfg_text = float(effective_spec.cfg_scale_text) if effective_spec is not None else 3.0
+                cfg_cap = float(effective_spec.cfg_scale_caption) if effective_spec is not None else 3.0
+                cfg_spk = float(effective_spec.cfg_scale_speaker) if effective_spec is not None else 5.0
 
             regen_wav = tmp / f"regen_{rec.chunk_index:04d}.wav"
             engine.synthesize(
@@ -250,7 +298,12 @@ def run_content_verification(
                     ref_wavs=ref_wavs,
                     no_ref=(ref_latent is None and not ref_wavs),
                     seed=rec.seed,
-                    truncation_factor=job.truncation_factor,
+                    truncation_factor=trunc,
+                    duration_scale=dur_scale,
+                    num_steps=num_steps,
+                    cfg_scale_text=cfg_text,
+                    cfg_scale_caption=cfg_cap,
+                    cfg_scale_speaker=cfg_spk,
                 ),
                 regen_wav,
             )

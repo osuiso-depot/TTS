@@ -376,13 +376,19 @@ class MockTTSEngine(BaseTTSEngine):
                 ",".join(str(p) for p in (params.ref_wavs or [])),
                 str(params.seed),
                 str(params.truncation_factor),
+                f"{float(params.duration_scale):.4f}",
+                str(params.num_steps or ""),
+                f"{float(params.cfg_scale_text):.4f}",
+                f"{float(params.cfg_scale_caption):.4f}",
+                f"{float(params.cfg_scale_speaker):.4f}",
                 self.profile.hf_checkpoint,
             ]
         )
         h = hashlib.sha256(key_str.encode("utf-8")).digest()
         freq_base = 220.0 + (int.from_bytes(h[:2], "big") % 440)
         freq_mod = 3.0 + (h[2] % 12)
-        dur = max(0.35, min(4.0, 0.3 + len(params.text) * 0.045))
+        base_dur = max(0.35, min(4.0, 0.3 + len(params.text) * 0.045))
+        dur = max(0.25, min(5.5, base_dur * max(0.5, float(params.duration_scale))))
         n_samples = int(round(dur * DEFAULT_SAMPLE_RATE))
         t = np.linspace(0.0, dur, n_samples, endpoint=False, dtype=np.float32)
         envelope = np.minimum(1.0, np.minimum(t * 25.0, (dur - t) * 25.0))

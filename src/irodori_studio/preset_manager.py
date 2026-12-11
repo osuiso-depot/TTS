@@ -46,6 +46,12 @@ class VoicePreset:
     normal_caption: str = DEFAULT_NORMAL_CAPTION
     moaning_caption: str = DEFAULT_MOANING_CAPTION
     default_seed: int = 42
+    truncation_factor: float = 0.85
+    duration_scale: float = 1.0
+    num_steps: int = 0
+    cfg_scale_text: float = 3.0
+    cfg_scale_caption: float = 3.0
+    cfg_scale_speaker: float = 5.0
     source_type: str = "curated"
     notes: str = ""
     aliases: list[str] = field(default_factory=list)
@@ -62,6 +68,12 @@ class VoicePreset:
             normal_caption=str(data.get("normal_caption", DEFAULT_NORMAL_CAPTION)),
             moaning_caption=str(data.get("moaning_caption", DEFAULT_MOANING_CAPTION)),
             default_seed=int(data.get("default_seed", 42)),
+            truncation_factor=float(data.get("truncation_factor", 0.85)),
+            duration_scale=float(data.get("duration_scale", 1.0)),
+            num_steps=int(data.get("num_steps", 0) or 0),
+            cfg_scale_text=float(data.get("cfg_scale_text", 3.0)),
+            cfg_scale_caption=float(data.get("cfg_scale_caption", 3.0)),
+            cfg_scale_speaker=float(data.get("cfg_scale_speaker", 5.0)),
             source_type=str(data.get("source_type", "curated")),
             notes=str(data.get("notes", "")),
             aliases=[str(a) for a in data.get("aliases", [])],
@@ -220,9 +232,15 @@ class PresetManager:
         normal_caption: str | None = None,
         moaning_caption: str | None = None,
         default_seed: int | None = None,
+        truncation_factor: float | None = None,
+        duration_scale: float | None = None,
+        num_steps: int | None = None,
+        cfg_scale_text: float | None = None,
+        cfg_scale_caption: float | None = None,
+        cfg_scale_speaker: float | None = None,
         notes: str | None = None,
     ) -> VoicePreset:
-        """Persist edits to a preset's captions, seed, or display metadata."""
+        """Persist edits to a base voice preset's captions, seed, template params, or metadata."""
         preset = self.get_preset(preset_id)
         if display_name is not None and display_name.strip():
             preset.display_name = display_name.strip()
@@ -232,6 +250,18 @@ class PresetManager:
             preset.moaning_caption = moaning_caption.strip()
         if default_seed is not None:
             preset.default_seed = int(default_seed)
+        if truncation_factor is not None:
+            preset.truncation_factor = float(truncation_factor)
+        if duration_scale is not None:
+            preset.duration_scale = float(duration_scale)
+        if num_steps is not None:
+            preset.num_steps = max(0, int(num_steps))
+        if cfg_scale_text is not None:
+            preset.cfg_scale_text = float(cfg_scale_text)
+        if cfg_scale_caption is not None:
+            preset.cfg_scale_caption = float(cfg_scale_caption)
+        if cfg_scale_speaker is not None:
+            preset.cfg_scale_speaker = float(cfg_scale_speaker)
         if notes is not None:
             preset.notes = notes.strip()
 

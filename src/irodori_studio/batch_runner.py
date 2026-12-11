@@ -26,12 +26,19 @@ from .drive_storage import (
 )
 from .preset_manager import PresetManager, VoicePreset
 from .script_spec.schema import ScriptJob
-from .script_spec.transforms import apply_moaning_pattern_c, apply_provisional_transforms
+from .script_spec.transforms import (
+    apply_moaning_pattern_c,
+    apply_oho_hybrid_pattern,
+    apply_provisional_transforms,
+    apply_replacement_table,
+    find_unregistered_censored_chars,
+)
 from .script_spec.verifier import (
     ContentVerificationReport,
     run_content_verification,
     run_structural_verification,
 )
+from .setting_preset_manager import SettingPresetManager
 from .tts_engine import BaseTTSEngine, SynthesizeParams
 
 
@@ -73,7 +80,7 @@ def _resolve_preset_reference(
     """Return (ref_latent, ref_wavs, fingerprint) for a preset, caching DACVAE latent on Drive."""
     if preset is None:
         return None, None, "no_ref"
-    fingerprint = preset_manager.compute_clips_fingerprint(preset.preset_id)
+    fingerprint = f"{preset.preset_id}:{preset_manager.compute_clips_fingerprint(preset.preset_id)}"
     try:
         latent = preset_manager.ensure_latent(preset.preset_id, engine)
         return latent, None, fingerprint
@@ -101,37 +108,57 @@ def run_oneshot(
     cfg_scale_caption: float = 3.0,
     cfg_scale_speaker: float = 5.0,
     caption_override: str = "",
+    setting_preset_id: str | None = None,
+    setting_preset_manager: SettingPresetManager | None = None,
 ) -> OneShotResult:
-    """Synthesize a single utterance with optional style preset and note-spec text normalization."""
+    """Synthesize a single utterance with optional setting/style preset and note-spec text normalization."""
     raw_text = text.strip()
     if not raw_text:
         raise ValueError("読み上げるテキストを入力してください。")
 
-    preset = preset_manager.resolve_speaker(preset_id) if preset_id else None
+    setting_preset = (
+        setting_preset_manager.resolve_preset(setting_preset_id)
+        if (setting_preset_manager is not None and setting_preset_id)
+        else None
+    )
+    effective_voice_id = preset_id or (setting_preset.voice_preset_id if setting_preset else None)
+    preset = preset_manager.resolve_speaker(effective_voice_id) if effective_voice_id else None
     style_presets = dicts.caption_presets.get("oneshot_style_presets", {})
     style_cfg = style_presets.get(style_name, {}) if isinstance(style_presets, dict) else {}
 
     warnings: list[str] = []
+    preserve_expressive = bool(style_cfg.get("preserve_expressive_marks", False))
     synth_text = raw_text
     if apply_note_transforms:
-        prov = apply_provisional_transforms(
-            raw_text,
-            is_sfx_span=False,
-            replacement_table=dicts.replacement_table,
-            ignore_symbols=dicts.ignore_symbols,
-            max_chunk_len=240,
-        )
-        synth_text = "".join(prov.chunks) or raw_text
-        if prov.unregistered_censored:
-            warnings.append(
-                f"未登録の伏せ字が残っています: {', '.join(prov.unregistered_censored)}"
+        if preserve_expressive:
+            # Oho-safe preprocessing: apply censored-word replacement only,
+            # preserving voiced vowels (お゛), hearts (♥), full-width spaces (　), and raw oho spelling.
+            synth_text = apply_replacement_table(raw_text, dicts.replacement_table)
+            unreg = find_unregistered_censored_chars(synth_text)
+            if unreg:
+                warnings.append(f"未登録の伏せ字が残っています: {', '.join(unreg)}")
+        else:
+            prov = apply_provisional_transforms(
+                raw_text,
+                is_sfx_span=False,
+                replacement_table=dicts.replacement_table,
+                ignore_symbols=dicts.ignore_symbols,
+                max_chunk_len=240,
             )
+            synth_text = "".join(prov.chunks) or raw_text
+            if prov.unregistered_censored:
+                warnings.append(
+                    f"未登録の伏せ字が残っています: {', '.join(prov.unregistered_censored)}"
+                )
 
     mode = str(style_cfg.get("mode", "normal"))
+    pattern_mode = str(style_cfg.get("pattern_mode", ""))
     prefix_emoji = str(style_cfg.get("prefix_emoji", ""))
     suffix_emoji = str(style_cfg.get("suffix_emoji", ""))
 
-    if style_name.startswith("喘ぎ"):
+    if pattern_mode == "oho_hybrid" or style_name.startswith("おほ声"):
+        synth_text = apply_oho_hybrid_pattern(synth_text)
+    elif pattern_mode == "moaning_c" or style_name.startswith("喘ぎ"):
         synth_text = apply_moaning_pattern_c(synth_text)
     else:
         if prefix_emoji and not synth_text.startswith(prefix_emoji):
@@ -139,12 +166,21 @@ def run_oneshot(
         if suffix_emoji and not synth_text.endswith(suffix_emoji):
             synth_text = f"{synth_text}{suffix_emoji}"
 
+    is_moan_like = mode in ("moaning", "oho")
     if caption_override.strip():
         effective_caption = caption_override.strip()
     elif str(style_cfg.get("caption_override", "")).strip():
         effective_caption = str(style_cfg["caption_override"]).strip()
+    elif setting_preset is not None:
+        sp_cap = setting_preset.moaning_caption if is_moan_like else setting_preset.normal_caption
+        if sp_cap.strip():
+            effective_caption = sp_cap.strip()
+        elif preset is not None:
+            effective_caption = preset.moaning_caption if is_moan_like else preset.normal_caption
+        else:
+            effective_caption = str(dicts.caption_presets.get("default_normal_caption", ""))
     elif preset is not None:
-        effective_caption = preset.moaning_caption if mode == "moaning" else preset.normal_caption
+        effective_caption = preset.moaning_caption if is_moan_like else preset.normal_caption
     else:
         effective_caption = str(
             dicts.caption_presets.get("default_normal_caption", "")
@@ -152,7 +188,7 @@ def run_oneshot(
 
     ref_latent, ref_wavs, _ = _resolve_preset_reference(preset, preset_manager, engine)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    tag = preset.preset_id if preset else "noref"
+    tag = setting_preset.setting_id if setting_preset else (preset.preset_id if preset else "noref")
     out_wav = layout.oneshot_outputs / f"{ts}_{tag}_s{int(seed)}.wav"
 
     synth_out = engine.synthesize(
@@ -193,6 +229,7 @@ def run_script_batch(
     engine: BaseTTSEngine,
     preset_manager: PresetManager,
     layout: DriveLayout,
+    setting_preset_manager: SettingPresetManager | None = None,
     force_regenerate_chunks: set[int] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> BatchRunResult:
@@ -222,23 +259,48 @@ def run_script_batch(
     ref_cache: dict[str, tuple[Path | None, list[Path] | None, str]] = {}
 
     for i, chunk in enumerate(job.chunks, start=1):
-        effective_caption, seed = job.resolve_chunk_condition(chunk)
         spec = job.speakers.get(chunk.speaker)
+        fallback_spec = None
+        if spec is None and setting_preset_manager is not None:
+            sp_match = setting_preset_manager.resolve_preset(chunk.speaker)
+            if sp_match is not None:
+                fallback_spec = setting_preset_manager.to_speaker_spec(
+                    sp_match, preset_manager, speaker_name=chunk.speaker
+                )
+        effective_spec = spec or fallback_spec
+        opts = job.resolve_chunk_synth_options(chunk, fallback_spec=fallback_spec)
+
         if chunk.speaker not in ref_cache:
-            preset = preset_manager.resolve_speaker(chunk.speaker)
-            if preset is None and spec and spec.preset_id:
-                preset = preset_manager.resolve_speaker(spec.preset_id)
+            preset = None
+            if effective_spec is not None and effective_spec.preset_id:
+                preset = preset_manager.resolve_speaker(effective_spec.preset_id)
+            if (
+                preset is None
+                and effective_spec is not None
+                and effective_spec.setting_preset_id
+                and setting_preset_manager is not None
+            ):
+                sp_obj = setting_preset_manager.resolve_preset(effective_spec.setting_preset_id)
+                if sp_obj and sp_obj.voice_preset_id:
+                    preset = preset_manager.resolve_speaker(sp_obj.voice_preset_id)
+            if preset is None:
+                preset = preset_manager.resolve_speaker(chunk.speaker)
             ref_cache[chunk.speaker] = _resolve_preset_reference(preset, preset_manager, engine)
 
         ref_latent, ref_wavs, ref_fp = ref_cache[chunk.speaker]
         cache_key = compute_chunk_cache_key(
             speaker=chunk.speaker,
             text=chunk.text,
-            caption=effective_caption,
-            seed=seed,
-            truncation_factor=job.truncation_factor,
+            caption=opts.caption,
+            seed=opts.seed,
+            truncation_factor=opts.truncation_factor,
             checkpoint=engine.checkpoint_id,
             ref_fingerprint=ref_fp,
+            duration_scale=opts.duration_scale,
+            num_steps=opts.num_steps,
+            cfg_scale_text=opts.cfg_scale_text,
+            cfg_scale_caption=opts.cfg_scale_caption,
+            cfg_scale_speaker=opts.cfg_scale_speaker,
         )
         wav_path = chunks_dir / f"{chunk.chunk_index:04d}_{cache_key}.wav"
 
@@ -255,12 +317,17 @@ def run_script_batch(
             engine.synthesize(
                 SynthesizeParams(
                     text=chunk.text,
-                    caption=effective_caption,
+                    caption=opts.caption,
                     ref_latent=ref_latent,
                     ref_wavs=ref_wavs,
                     no_ref=(ref_latent is None and not ref_wavs),
-                    seed=seed,
-                    truncation_factor=job.truncation_factor,
+                    seed=opts.seed,
+                    truncation_factor=opts.truncation_factor,
+                    duration_scale=opts.duration_scale,
+                    num_steps=opts.num_steps,
+                    cfg_scale_text=opts.cfg_scale_text,
+                    cfg_scale_caption=opts.cfg_scale_caption,
+                    cfg_scale_speaker=opts.cfg_scale_speaker,
                 ),
                 wav_path,
             )
@@ -277,8 +344,8 @@ def run_script_batch(
                 is_moaning=chunk.is_moaning,
                 display_text=chunk.display_text,
                 synthesis_text=chunk.text,
-                effective_caption=effective_caption,
-                seed=seed,
+                effective_caption=opts.caption,
+                seed=opts.seed,
                 gap_after=chunk.gap_after,
                 wav_path=wav_path,
                 duration_sec=dur,
@@ -359,6 +426,7 @@ def verify_batch_contents(
     records: list[ChunkAudioRecord],
     engine: BaseTTSEngine,
     preset_manager: PresetManager,
+    setting_preset_manager: SettingPresetManager | None = None,
     extra_chunk_indices: list[int] | None = None,
 ) -> ContentVerificationReport:
     """Wrapper invoking Section 8 structural + independent sample content verification."""
@@ -367,5 +435,6 @@ def verify_batch_contents(
         records,
         engine=engine,
         preset_manager=preset_manager,
+        setting_preset_manager=setting_preset_manager,
         extra_chunk_indices=extra_chunk_indices,
     )

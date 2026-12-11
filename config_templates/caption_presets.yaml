@@ -8,18 +8,63 @@ moaning_caption_templates:
   husky: "若い女性の声。中くらいからやや低め。掠れた息づかいが混じり、震える声で、抑えきれない喘ぎを漏らすように話す。"
   whisper: "若い女性の声。耳元で囁くような吐息混じりの近い距離感で、甘く艶っぽく話す。"
   intense: "若い女性の声。呼吸が荒く切迫した吐息を漏らしながら、声を上ずらせて強く喘ぐように話す。"
+  oho_mature: "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。"
 
 oneshot_style_presets:
   通常:
     mode: "normal"
+    pattern_mode: "normal"
     prefix_emoji: ""
     suffix_emoji: ""
     caption_override: ""
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.85
+      duration_scale: 1.0
+      cfg_scale_text: 3.0
+      cfg_scale_caption: 3.0
+      cfg_scale_speaker: 5.0
   喘ぎ（パターンC）:
     mode: "moaning"
+    pattern_mode: "moaning_c"
     prefix_emoji: "🥵"
     suffix_emoji: "🥵"
     caption_override: ""
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.85
+      duration_scale: 1.0
+      cfg_scale_text: 3.0
+      cfg_scale_caption: 3.0
+      cfg_scale_speaker: 5.0
+  おほ声（ハイブリッドE型）:
+    mode: "oho"
+    pattern_mode: "oho_hybrid"
+    preserve_expressive_marks: true
+    prefix_emoji: "💥🥵"
+    suffix_emoji: "💥🥵"
+    caption_override: "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。"
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.95
+      duration_scale: 1.0
+      cfg_scale_text: 3.0
+      cfg_scale_caption: 7.0
+      cfg_scale_speaker: 5.0
+  おほ声（高音キャラ補正）:
+    mode: "oho"
+    pattern_mode: "oho_hybrid"
+    preserve_expressive_marks: true
+    prefix_emoji: "💥🥵"
+    suffix_emoji: "💥🥵"
+    caption_override: "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。"
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.98
+      duration_scale: 1.05
+      cfg_scale_text: 3.0
+      cfg_scale_caption: 9.5
+      cfg_scale_speaker: 3.5
   囁き（耳元）:
     mode: "normal"
     prefix_emoji: "👂"
