@@ -57,28 +57,28 @@ def test_apply_oho_hybrid_pattern_routing_and_non_destructive() -> None:
     assert apply_oho_hybrid_pattern(manual_e) == manual_e
 
 
-def test_load_user_dictionaries_deep_merges_legacy_caption_presets(tmp_path: Path) -> None:
-    """Existing Drive caption_presets.yaml without oho styles still receives new built-in oho styles."""
+def test_load_user_dictionaries_deep_merges_v5_style_presets(tmp_path: Path) -> None:
+    """Existing Drive style_presets_v5.yaml without new styles still receives built-in v5 styles."""
     layout = ensure_layout(tmp_path / "IrodoriTTS")
-    legacy_yaml = {
+    custom_yaml = {
         "default_normal_caption": "カスタム既定キャプション",
         "oneshot_style_presets": {
             "通常": {
                 "mode": "normal",
-                "prefix_emoji": "",
-                "suffix_emoji": "",
+                "pattern_mode": "v5_tag",
+                "prefix_tag": "[calm]",
                 "caption_override": "ユーザー編集済み通常",
             },
             "ユーザー独自スタイル": {
                 "mode": "normal",
-                "prefix_emoji": "🫶",
-                "suffix_emoji": "",
+                "pattern_mode": "v5_tag",
+                "prefix_tag": "[gentle]",
                 "caption_override": "",
             },
         },
     }
-    (layout.config / "caption_presets.yaml").write_text(
-        yaml.safe_dump(legacy_yaml, allow_unicode=True, sort_keys=False),
+    (layout.config / "style_presets_v5.yaml").write_text(
+        yaml.safe_dump(custom_yaml, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
 
@@ -87,10 +87,11 @@ def test_load_user_dictionaries_deep_merges_legacy_caption_presets(tmp_path: Pat
     # User customizations preserved
     assert styles["通常"]["caption_override"] == "ユーザー編集済み通常"
     assert "ユーザー独自スタイル" in styles
-    # New built-in oho styles automatically merged in
-    assert "おほ声（ハイブリッドE型）" in styles
-    assert "おほ声（高音キャラ補正）" in styles
-    assert styles["おほ声（高音キャラ補正）"]["recommended_params"]["cfg_scale_caption"] == 9.5
+    # Built-in v5 styles automatically merged in
+    assert "喘ぎ（v5タグ）" in styles
+    assert "おほ声（v5強吐息）" in styles
+    assert styles["おほ声（v5強吐息）"]["recommended_params"]["cfg_scale_style"] == 7.0
+    assert styles["おほ声（v5強吐息）"]["recommended_params"]["cfg_scale_tag"] == 7.0
 
 
 def test_run_oneshot_oho_preserves_expressive_marks_and_replaces_censored(tmp_path: Path) -> None:
@@ -105,7 +106,7 @@ def test_run_oneshot_oho_preserves_expressive_marks_and_replaces_censored(tmp_pa
     res = run_oneshot(
         text="お゛っほぉ～んっ♥　チ〇ポ、子宮に、効くぅ～～んっ♥",
         preset_id=vp.preset_id,
-        style_name="おほ声（ハイブリッドE型）",
+        style_name="おほ声（v5強吐息）",
         export_format="wav",
         engine=eng,
         preset_manager=pm,
@@ -113,18 +114,20 @@ def test_run_oneshot_oho_preserves_expressive_marks_and_replaces_censored(tmp_pa
         dicts=dicts,
         apply_note_transforms=True,
         truncation_factor=0.95,
-        cfg_scale_caption=7.0,
-        cfg_scale_speaker=5.0,
+        cfg_scale_style=7.0,
+        cfg_scale_tag=7.0,
+        cfg_scale_speaker=4.5,
     )
-    # Censored word replaced, while ♥, \u3000, お゛ are preserved!
+    # Censored word replaced, while ♥, \u3000, お゛ are preserved and v5 tags applied!
     assert "チンポ" in res.synthesis_text
     assert "〇" not in res.synthesis_text
     assert "♥" in res.synthesis_text
     assert "\u3000" in res.synthesis_text
     assert "お゛っほぉ～んっ♥" in res.synthesis_text
-    assert "💥🥵" in res.synthesis_text
-    assert "😭🥺" in res.synthesis_text
-    assert "成熟した女性の声" in res.effective_caption
+    assert "[heavy breathing, trembling, ecstatic moan]" in res.synthesis_text
+    assert "[shaky exhale]" in res.synthesis_text
+    assert "喉を鳴らす太めの吐息" in res.effective_style_caption
+    assert res.effective_voice_caption == ""  # excluded because reference audio is present
 
 
 def test_gradio_ui_oho_recommended_params_and_high_cfg_caption_roundtrip() -> None:
@@ -158,22 +161,24 @@ def test_gradio_ui_oho_recommended_params_and_high_cfg_caption_roundtrip() -> No
         try:
             client = Client(url, verbose=False)
 
-            # 1. Apply recommended params for high-pitched oho style
-            rec_res = client.predict("おほ声（高音キャラ補正）", api_name="/_on_os_apply_style_params")
+            # 1. Apply recommended params for v5 oho style
+            rec_res = client.predict("おほ声（v5強吐息）", api_name="/_on_os_apply_style_params")
             assert rec_res[0] is True  # apply_note
-            assert abs(float(rec_res[1]) - 0.98) < 1e-6  # truncation_factor
+            assert abs(float(rec_res[1]) - 0.95) < 1e-6  # truncation_factor
             assert abs(float(rec_res[2]) - 1.05) < 1e-6  # duration_scale
             assert abs(float(rec_res[3]) - 3.0) < 1e-6  # cfg_text
-            assert abs(float(rec_res[4]) - 9.5) < 1e-6  # cfg_caption (> old 7.0 cap!)
-            assert abs(float(rec_res[5]) - 3.5) < 1e-6  # cfg_speaker
-            assert "おほ声（高音キャラ補正）" in rec_res[6]
+            assert abs(float(rec_res[4]) - 7.0) < 1e-6  # cfg_style
+            assert abs(float(rec_res[5]) - 7.0) < 1e-6  # cfg_tag
+            assert abs(float(rec_res[6]) - 4.5) < 1e-6  # cfg_speaker
+            assert abs(float(rec_res[7]) - 3.0) < 1e-6  # cfg_voice
+            assert "おほ声（v5強吐息）" in rec_res[8]
 
-            # 2. Save & restore a SettingPreset with CFG Caption = 10.5 and Truncation = 0.98
+            # 2. Save & restore a v5 SettingPreset with CFG Style = 10.5, CFG Tag = 8.0, Truncation = 0.98
             save_res = client.predict(
                 "桐花_おほ声チューン",
-                "高音キャラ補正テスト",
+                "v5強吐息テスト",
                 p1.preset_id,
-                "おほ声（高音キャラ補正）",
+                "おほ声（v5強吐息）",
                 True,
                 42,
                 0.98,
@@ -181,7 +186,10 @@ def test_gradio_ui_oho_recommended_params_and_high_cfg_caption_roundtrip() -> No
                 0,
                 3.0,
                 10.5,
-                3.5,
+                8.0,
+                4.5,
+                3.0,
+                "",
                 "",
                 "",
                 api_name="/_on_os_save_setting_preset",
@@ -190,16 +198,17 @@ def test_gradio_ui_oho_recommended_params_and_high_cfg_caption_roundtrip() -> No
             saved_id = spm.list_presets()[0].setting_id
 
             restored = client.predict(saved_id, api_name="/_on_os_setting_preset_change")
-            assert restored[2] == "おほ声（高音キャラ補正）"
+            assert restored[2] == "おほ声（v5強吐息）"
             assert abs(float(restored[5]) - 0.98) < 1e-6
-            assert abs(float(restored[9]) - 10.5) < 1e-6
-            assert abs(float(restored[10]) - 3.5) < 1e-6
+            assert abs(float(restored[9]) - 10.5) < 1e-6  # cfg_style
+            assert abs(float(restored[10]) - 8.0) < 1e-6  # cfg_tag
+            assert abs(float(restored[11]) - 4.5) < 1e-6  # cfg_speaker
 
-            # 3. Run one-shot generation with the E-pattern oho style
+            # 3. Run one-shot generation with the v5 oho style
             out_audio, out_dl, out_info = client.predict(
-                "💥🥵お゛っほぉ～んっ♥　💥🥵チンポ、💋💋子宮に💋💋どちゅ😭どちゅっ😭🥺効くぅ～～んっ♥💥🥵",
+                "お゛っほぉ～んっ♥　効くぅ～～んっ♥",
                 p1.preset_id,
-                "おほ声（高音キャラ補正）",
+                "おほ声（v5強吐息）",
                 "wav",
                 True,
                 42,
@@ -208,7 +217,10 @@ def test_gradio_ui_oho_recommended_params_and_high_cfg_caption_roundtrip() -> No
                 0,
                 3.0,
                 10.5,
-                3.5,
+                8.0,
+                4.5,
+                3.0,
+                "",
                 "",
                 saved_id,
                 api_name="/_on_os_generate",
@@ -216,7 +228,7 @@ def test_gradio_ui_oho_recommended_params_and_high_cfg_caption_roundtrip() -> No
             assert out_audio and Path(out_audio).is_file()
             assert out_dl and Path(out_dl).is_file()
             assert "生成完了" in out_info
-            assert "成熟した女性の声" in out_info
+            assert "喉を鳴らす太めの吐息" in out_info
         finally:
             app.close()
     finally:

@@ -54,6 +54,8 @@ class OneShotResult:
     used_seed: int
     elapsed_sec: float
     warnings: list[str] = field(default_factory=list)
+    effective_voice_caption: str = ""
+    effective_style_caption: str = ""
 
 
 @dataclass
@@ -89,6 +91,31 @@ def _resolve_preset_reference(
         return None, clips or None, fingerprint
 
 
+def _apply_v5_style_tags(
+    text: str,
+    *,
+    prefix_tag: str = "",
+    suffix_tag: str = "",
+    wrap_scope_tag: str = "",
+) -> str:
+    """Apply v5 inline/scoped tags cleanly without duplicating existing tags."""
+    out = text.strip()
+    ptag = prefix_tag.strip()
+    stag = suffix_tag.strip()
+    wtag = wrap_scope_tag.strip().strip("<>")
+
+    if ptag and not out.startswith("[") and not out.startswith(f"<{wtag}>"):
+        out = f"{ptag}{out}"
+    if stag and not out.endswith("]") and not out.endswith(f"</{wtag}>"):
+        out = f"{out}{stag}"
+    if wtag:
+        open_tok = f"<{wtag}>"
+        close_tok = f"</{wtag}>"
+        if not (out.startswith(open_tok) and out.endswith(close_tok)):
+            out = f"{open_tok}{out}{close_tok}"
+    return out
+
+
 def run_oneshot(
     *,
     text: str,
@@ -105,13 +132,18 @@ def run_oneshot(
     duration_scale: float = 1.0,
     num_steps: int | None = None,
     cfg_scale_text: float = 3.0,
-    cfg_scale_caption: float = 3.0,
+    cfg_scale_caption: float | None = None,
+    cfg_scale_voice: float = 3.0,
+    cfg_scale_style: float = 5.0,
+    cfg_scale_tag: float = 5.0,
     cfg_scale_speaker: float = 5.0,
     caption_override: str = "",
+    voice_caption_override: str = "",
+    style_caption_override: str = "",
     setting_preset_id: str | None = None,
     setting_preset_manager: SettingPresetManager | None = None,
 ) -> OneShotResult:
-    """Synthesize a single utterance with optional setting/style preset and note-spec text normalization."""
+    """Synthesize a single utterance with optional setting/style preset and v5 tags/captions."""
     raw_text = text.strip()
     if not raw_text:
         raise ValueError("読み上げるテキストを入力してください。")
@@ -131,8 +163,6 @@ def run_oneshot(
     synth_text = raw_text
     if apply_note_transforms:
         if preserve_expressive:
-            # Oho-safe preprocessing: apply censored-word replacement only,
-            # preserving voiced vowels (お゛), hearts (♥), full-width spaces (　), and raw oho spelling.
             synth_text = apply_replacement_table(raw_text, dicts.replacement_table)
             unreg = find_unregistered_censored_chars(synth_text)
             if unreg:
@@ -153,40 +183,68 @@ def run_oneshot(
 
     mode = str(style_cfg.get("mode", "normal"))
     pattern_mode = str(style_cfg.get("pattern_mode", ""))
-    prefix_emoji = str(style_cfg.get("prefix_emoji", ""))
-    suffix_emoji = str(style_cfg.get("suffix_emoji", ""))
 
-    if pattern_mode == "oho_hybrid" or style_name.startswith("おほ声"):
+    if pattern_mode == "v5_tag":
+        synth_text = _apply_v5_style_tags(
+            synth_text,
+            prefix_tag=str(style_cfg.get("prefix_tag", "")),
+            suffix_tag=str(style_cfg.get("suffix_tag", "")),
+            wrap_scope_tag=str(style_cfg.get("wrap_scope_tag", "")),
+        )
+    elif pattern_mode == "raw":
+        pass
+    elif pattern_mode == "oho_hybrid":
         synth_text = apply_oho_hybrid_pattern(synth_text)
-    elif pattern_mode == "moaning_c" or style_name.startswith("喘ぎ"):
+    elif pattern_mode == "moaning_c":
         synth_text = apply_moaning_pattern_c(synth_text)
     else:
+        prefix_emoji = str(style_cfg.get("prefix_emoji", ""))
+        suffix_emoji = str(style_cfg.get("suffix_emoji", ""))
         if prefix_emoji and not synth_text.startswith(prefix_emoji):
             synth_text = f"{prefix_emoji}{synth_text}"
         if suffix_emoji and not synth_text.endswith(suffix_emoji):
             synth_text = f"{synth_text}{suffix_emoji}"
 
     is_moan_like = mode in ("moaning", "oho")
-    if caption_override.strip():
-        effective_caption = caption_override.strip()
+    explicit_style = (style_caption_override or caption_override).strip()
+    if explicit_style:
+        effective_style = explicit_style
     elif str(style_cfg.get("caption_override", "")).strip():
-        effective_caption = str(style_cfg["caption_override"]).strip()
+        effective_style = str(style_cfg["caption_override"]).strip()
     elif setting_preset is not None:
         sp_cap = setting_preset.moaning_caption if is_moan_like else setting_preset.normal_caption
         if sp_cap.strip():
-            effective_caption = sp_cap.strip()
+            effective_style = sp_cap.strip()
         elif preset is not None:
-            effective_caption = preset.moaning_caption if is_moan_like else preset.normal_caption
+            effective_style = preset.moaning_caption if is_moan_like else preset.normal_caption
         else:
-            effective_caption = str(dicts.caption_presets.get("default_normal_caption", ""))
+            effective_style = str(dicts.caption_presets.get("default_normal_caption", ""))
     elif preset is not None:
-        effective_caption = preset.moaning_caption if is_moan_like else preset.normal_caption
+        effective_style = preset.moaning_caption if is_moan_like else preset.normal_caption
     else:
-        effective_caption = str(
-            dicts.caption_presets.get("default_normal_caption", "")
-        )
+        effective_style = str(dicts.caption_presets.get("default_normal_caption", ""))
 
     ref_latent, ref_wavs, _ = _resolve_preset_reference(preset, preset_manager, engine)
+    has_ref = bool(ref_latent is not None or ref_wavs)
+
+    raw_voice_cap = voice_caption_override.strip()
+    if not raw_voice_cap and setting_preset is not None:
+        raw_voice_cap = getattr(setting_preset, "voice_caption", "").strip()
+    if has_ref:
+        if voice_caption_override.strip():
+            warnings.append(
+                "v5仕様により参照音声と Voice caption は併用できないため、参照音声を優先し Voice caption はスキップしました。"
+            )
+        effective_voice = ""
+    else:
+        effective_voice = raw_voice_cap or str(dicts.caption_presets.get("default_voice_caption", ""))
+
+    eff_cfg_style = (
+        float(cfg_scale_caption)
+        if (cfg_scale_caption is not None and abs(float(cfg_scale_style) - 5.0) < 1e-6)
+        else float(cfg_scale_style)
+    )
+
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     tag = setting_preset.setting_id if setting_preset else (preset.preset_id if preset else "noref")
     out_wav = layout.oneshot_outputs / f"{ts}_{tag}_s{int(seed)}.wav"
@@ -194,16 +252,20 @@ def run_oneshot(
     synth_out = engine.synthesize(
         SynthesizeParams(
             text=synth_text,
-            caption=effective_caption,
+            caption=effective_style,
+            voice_caption=effective_voice or None,
+            style_caption=effective_style or None,
             ref_latent=ref_latent,
             ref_wavs=ref_wavs,
-            no_ref=(ref_latent is None and not ref_wavs),
+            no_ref=(not has_ref),
             seed=int(seed),
             truncation_factor=truncation_factor,
             num_steps=num_steps if (num_steps and num_steps > 0) else None,
             duration_scale=duration_scale,
             cfg_scale_text=cfg_scale_text,
-            cfg_scale_caption=cfg_scale_caption,
+            cfg_scale_voice=cfg_scale_voice,
+            cfg_scale_style=eff_cfg_style,
+            cfg_scale_tag=cfg_scale_tag,
             cfg_scale_speaker=cfg_scale_speaker,
         ),
         out_wav,
@@ -214,7 +276,9 @@ def run_oneshot(
         audio_path=final_audio,
         wav_path=synth_out.wav_path,
         synthesis_text=synth_text,
-        effective_caption=effective_caption,
+        effective_caption=effective_style,
+        effective_voice_caption=effective_voice,
+        effective_style_caption=effective_style,
         duration_sec=synth_out.duration_sec,
         used_seed=synth_out.used_seed,
         elapsed_sec=synth_out.elapsed_sec,

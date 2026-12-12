@@ -7,7 +7,13 @@ from typing import Literal
 
 DEFAULT_CODEC_REPO = "Aratako/Semantic-DACVAE-Japanese-32dim"
 
-ProfileChoice = Literal["auto", "quality", "balanced", "fast", "large_int8"]
+ProfileChoice = Literal["auto", "quality", "fast", "quantized_int8", "quantized_fp8"]
+
+# Legacy v4 profile keys accepted for smooth migration
+LEGACY_PROFILE_ALIASES: dict[str, str] = {
+    "balanced": "quality",
+    "large_int8": "quantized_int8",
+}
 
 
 @dataclass(frozen=True)
@@ -38,7 +44,7 @@ class GPUInfo:
 
 @dataclass(frozen=True)
 class ModelPreset:
-    """Predefined Irodori-TTS checkpoint configuration."""
+    """Predefined Irodori-TTS v5 checkpoint configuration."""
 
     key: str
     label: str
@@ -47,44 +53,49 @@ class ModelPreset:
     default_steps: int | None
     min_vram_gb: float
     description: str
+    supports_voice_design: bool = True
 
 
 MODEL_PRESETS: dict[str, ModelPreset] = {
     "quality": ModelPreset(
         key="quality",
-        label="品質重視 (v4-Large / 3.29B)",
-        hf_checkpoint="Aratako/Irodori-TTS-v4-Large",
+        label="標準・高品質 (v5-Small / 1.19B)",
+        hf_checkpoint="Aratako/Irodori-TTS-v5-Small",
         is_meanflow=False,
-        default_steps=None,
-        min_vram_gb=20.0,
-        description="T5Gemma 2採用の最上位モデル。L4 (22.5GB) / A100 / H100 向け。",
-    ),
-    "balanced": ModelPreset(
-        key="balanced",
-        label="バランス (v4.1-Small / 766M)",
-        hf_checkpoint="Aratako/Irodori-TTS-v4.1-Small",
-        is_meanflow=False,
-        default_steps=None,
+        default_steps=40,
         min_vram_gb=8.0,
-        description="改良済み長さ予測を搭載した軽量・高品質モデル。T4 (15GB) でも安定動作。",
+        description="ModernBERT-ja＋分離Voice/Styleキャプション＆タグ制御対応のv5標準モデル。v4-Largeを上回る正読率・話者類似度でT4〜H100すべてに対応。",
+        supports_voice_design=True,
     ),
     "fast": ModelPreset(
         key="fast",
-        label="高速 (v4.1-Small-MF / MeanFlow 4ステップ)",
-        hf_checkpoint="Aratako/Irodori-TTS-v4.1-Small-MF",
+        label="高速 (v5-Small-MF / MeanFlow 4ステップ)",
+        hf_checkpoint="Aratako/Irodori-TTS-v5-Small-MF",
         is_meanflow=True,
         default_steps=4,
         min_vram_gb=8.0,
-        description="MeanFlow蒸留により4ステップで超高速生成。試作や大量小説バッチ向け。",
+        description="MeanFlow蒸留により4ステップで超高速生成。参照音声＋Styleキャプション＋タグ対応（Voice Design非対応）。",
+        supports_voice_design=False,
     ),
-    "large_int8": ModelPreset(
-        key="large_int8",
-        label="省VRAM高品質 (v4-Large INT8量子化)",
-        hf_checkpoint="Aratako/Irodori-TTS-v4-Large-Quantized/int8-weight-only",
+    "quantized_int8": ModelPreset(
+        key="quantized_int8",
+        label="省VRAM (v5-Small INT8量子化)",
+        hf_checkpoint="Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only",
         is_meanflow=False,
-        default_steps=None,
-        min_vram_gb=12.0,
-        description="v4-LargeのINT8重み量子化版。T4などVRAMが限られる環境でLargeを使いたい場合向け。",
+        default_steps=40,
+        min_vram_gb=6.0,
+        description="torchao INT8重み量子化版。VRAM消費を抑えつつv5-Smallの全制御機能を利用可能。",
+        supports_voice_design=True,
+    ),
+    "quantized_fp8": ModelPreset(
+        key="quantized_fp8",
+        label="省VRAM・高速 (v5-Small FP8量子化)",
+        hf_checkpoint="Aratako/Irodori-TTS-v5-Small-Quantized/float8-weight-only",
+        is_meanflow=False,
+        default_steps=40,
+        min_vram_gb=6.0,
+        description="torchao FP8重み量子化版。L4/A100/H100 (bf16対応GPU) 向けの省メモリ高速モデル。",
+        supports_voice_design=True,
     ),
 }
 
@@ -141,9 +152,9 @@ def detect_gpu() -> GPUInfo:
 
 
 def select_recommended_profile(gpu: GPUInfo) -> RuntimeProfile:
-    """Automatically choose the best Irodori-TTS checkpoint and precision for the GPU."""
+    """Automatically choose the best Irodori-TTS v5 checkpoint and precision for the GPU."""
+    preset = MODEL_PRESETS["quality"]
     if not gpu.available:
-        preset = MODEL_PRESETS["balanced"]
         return RuntimeProfile(
             preset_key=preset.key,
             label=preset.label,
@@ -155,33 +166,23 @@ def select_recommended_profile(gpu: GPUInfo) -> RuntimeProfile:
             codec_precision="fp32",
             default_steps=preset.default_steps,
             is_meanflow=preset.is_meanflow,
-            reason="GPUが割り当てられていないため、CPU上のv4.1-Small(fp32)を選択しました。",
+            reason="GPUが割り当てられていないため、CPU上の Irodori-TTS-v5-Small (fp32) を選択しました。",
             warnings=(
                 "Colabの「ランタイム > ランタイムのタイプを変更」から GPU (T4 / L4 / A100) を有効化してください。",
             ),
         )
 
-    if gpu.supports_bf16 and gpu.vram_gb >= 20.0:
-        preset = MODEL_PRESETS["quality"]
-        return RuntimeProfile(
-            preset_key=preset.key,
-            label=preset.label,
-            hf_checkpoint=preset.hf_checkpoint,
-            codec_repo=DEFAULT_CODEC_REPO,
-            model_device="cuda",
-            model_precision="bf16",
-            codec_device="cuda",
-            codec_precision="fp32",
-            default_steps=preset.default_steps,
-            is_meanflow=preset.is_meanflow,
-            reason=(
-                f"{gpu.name} ({gpu.vram_gb:.1f}GB, bf16対応) を検出したため、"
-                "最上位品質の Irodori-TTS-v4-Large (bf16) を自動選択しました。"
-            ),
-        )
-
-    preset = MODEL_PRESETS["balanced"]
     precision: Literal["fp32", "bf16"] = "bf16" if gpu.supports_bf16 else "fp32"
+    if gpu.supports_bf16:
+        reason = (
+            f"{gpu.name} ({gpu.vram_gb:.1f}GB, bf16対応) を検出したため、"
+            "Irodori-TTS-v5-Small (bf16) を自動選択しました。"
+        )
+    else:
+        reason = (
+            f"{gpu.name} ({gpu.vram_gb:.1f}GB, SM {gpu.compute_major}.{gpu.compute_minor}) を検出したため、"
+            "安定動作する Irodori-TTS-v5-Small (fp32) を自動選択しました。"
+        )
     return RuntimeProfile(
         preset_key=preset.key,
         label=preset.label,
@@ -193,18 +194,16 @@ def select_recommended_profile(gpu: GPUInfo) -> RuntimeProfile:
         codec_precision="fp32",
         default_steps=preset.default_steps,
         is_meanflow=preset.is_meanflow,
-        reason=(
-            f"{gpu.name} ({gpu.vram_gb:.1f}GB, SM {gpu.compute_major}.{gpu.compute_minor}) を検出したため、"
-            f"安定動作する Irodori-TTS-v4.1-Small ({precision}) を自動選択しました。"
-        ),
+        reason=reason,
     )
 
 
 def resolve_profile_choice(choice: str, gpu: GPUInfo) -> RuntimeProfile:
-    """Resolve explicit UI choice ('auto' | 'quality' | 'balanced' | 'fast' | 'large_int8')."""
+    """Resolve explicit UI choice ('auto' | 'quality' | 'fast' | 'quantized_int8' | 'quantized_fp8')."""
     normalized = str(choice).strip().lower()
     if normalized in ("", "auto"):
         return select_recommended_profile(gpu)
+    normalized = LEGACY_PROFILE_ALIASES.get(normalized, normalized)
     if normalized not in MODEL_PRESETS:
         raise ValueError(
             f"Unknown model profile '{choice}'. Expected one of: auto, {', '.join(MODEL_PRESETS)}."
@@ -221,10 +220,10 @@ def resolve_profile_choice(choice: str, gpu: GPUInfo) -> RuntimeProfile:
         # Irodori-TTS only accepts fp32 or bf16. Use bf16 when natively supported (SM >= 8.0),
         # otherwise fp32 (e.g. Tesla T4 SM 7.5).
         precision = "bf16" if gpu.supports_bf16 else "fp32"
-        if preset.key == "quality" and (not gpu.supports_bf16 or gpu.vram_gb < preset.min_vram_gb):
+        if preset.key == "quantized_fp8" and not gpu.supports_bf16:
             warnings.append(
-                f"{gpu.name} ({gpu.vram_gb:.1f}GB) では v4-Large フル精度はVRAM不足になる可能性があります。"
-                "OOM時は「バランス (v4.1-Small)」または「省VRAM高品質 (v4-Large INT8)」へ切り替えてください。"
+                f"{gpu.name} は bf16/FP8 非対応世代 (SM {gpu.compute_major}.{gpu.compute_minor}) のため、"
+                "FP8量子化は動作しない場合があります。T4では「標準 (v5-Small)」または「省VRAM (INT8)」を推奨します。"
             )
         elif gpu.vram_gb < preset.min_vram_gb:
             warnings.append(

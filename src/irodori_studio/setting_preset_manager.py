@@ -25,13 +25,24 @@ def _slugify_setting_id(value: str) -> str:
     return slug or "character_setting"
 
 
+V4_TO_V5_STYLE_MAP: dict[str, str] = {
+    "通常": "通常",
+    "喘ぎ（パターンC）": "喘ぎ（v5タグ）",
+    "おほ声（ハイブリッドE型）": "おほ声（v5強吐息）",
+    "おほ声（高音キャラ補正）": "おほ声（v5強吐息）",
+    "囁き（耳元）": "囁き（耳元）",
+    "吐息・脱力": "吐息・脱力",
+    "くすくす笑い": "くすくす笑い",
+}
+
+
 @dataclass
 class SettingPreset:
-    """Persistent character voice-acting setting preset stored in setting_presets/<setting_id>.json.
+    """Persistent character voice-acting setting preset stored in engines/v5/setting_presets/<setting_id>.json.
 
     Clearly separated from VoicePreset (reference audio assets & base template defaults),
-    a SettingPreset references a base VoicePreset and captures all tuned one-shot & batch
-    synthesis parameters (captions, style, speed, seed, truncation, steps, CFG scales).
+    a SettingPreset references a base VoicePreset (or uses voice_caption for voice design)
+    and captures all tuned one-shot & batch synthesis parameters.
     """
 
     setting_id: str
@@ -39,6 +50,7 @@ class SettingPreset:
     voice_preset_id: str | None = None
     style_name: str = "通常"
     apply_note_transforms: bool = True
+    voice_caption: str = ""
     normal_caption: str = DEFAULT_NORMAL_CAPTION
     moaning_caption: str = DEFAULT_MOANING_CAPTION
     caption_override: str = ""
@@ -48,7 +60,11 @@ class SettingPreset:
     num_steps: int = 0
     cfg_scale_text: float = 3.0
     cfg_scale_caption: float = 3.0
+    cfg_scale_voice: float = 3.0
+    cfg_scale_style: float = 5.0
+    cfg_scale_tag: float = 5.0
     cfg_scale_speaker: float = 5.0
+    engine_generation: str = "v5"
     notes: str = ""
     aliases: list[str] = field(default_factory=list)
 
@@ -57,12 +73,16 @@ class SettingPreset:
         raw_voice = data.get("voice_preset_id")
         voice_id = str(raw_voice).strip() if raw_voice not in (None, "") else None
         raw_steps = data.get("num_steps", 0)
+        raw_cfg_cap = float(data.get("cfg_scale_caption", 3.0))
+        raw_cfg_style = data.get("cfg_scale_style")
+        eff_cfg_style = float(raw_cfg_style) if raw_cfg_style is not None else 5.0
         return cls(
             setting_id=str(data["setting_id"]),
             display_name=str(data.get("display_name", data["setting_id"])),
             voice_preset_id=voice_id,
             style_name=str(data.get("style_name", "通常")),
             apply_note_transforms=bool(data.get("apply_note_transforms", True)),
+            voice_caption=str(data.get("voice_caption", "")),
             normal_caption=str(data.get("normal_caption", DEFAULT_NORMAL_CAPTION)),
             moaning_caption=str(data.get("moaning_caption", DEFAULT_MOANING_CAPTION)),
             caption_override=str(data.get("caption_override", "")),
@@ -71,8 +91,12 @@ class SettingPreset:
             duration_scale=float(data.get("duration_scale", 1.0)),
             num_steps=max(0, int(raw_steps or 0)),
             cfg_scale_text=float(data.get("cfg_scale_text", 3.0)),
-            cfg_scale_caption=float(data.get("cfg_scale_caption", 3.0)),
+            cfg_scale_caption=raw_cfg_cap,
+            cfg_scale_voice=float(data.get("cfg_scale_voice", 3.0)),
+            cfg_scale_style=eff_cfg_style,
+            cfg_scale_tag=float(data.get("cfg_scale_tag", 5.0)),
             cfg_scale_speaker=float(data.get("cfg_scale_speaker", 5.0)),
+            engine_generation=str(data.get("engine_generation", "v4")),
             notes=str(data.get("notes", "")),
             aliases=[str(a) for a in data.get("aliases", [])],
         )
@@ -82,7 +106,7 @@ class SettingPreset:
 
     def summary_line(self, voice_preset_manager: PresetManager | None = None) -> str:
         """Concise human-readable summary of voice base and key synthesis parameters."""
-        voice_label = "参照なし"
+        voice_label = "参照なし (Voice Design)" if self.voice_caption.strip() else "参照なし"
         if self.voice_preset_id:
             if voice_preset_manager is not None:
                 vp = voice_preset_manager.resolve_speaker(self.voice_preset_id)
@@ -93,7 +117,7 @@ class SettingPreset:
         return (
             f"声: {voice_label} / 話速x{self.duration_scale:.2f} / Seed {self.seed} / "
             f"Trunc {self.truncation_factor:.2f} / {steps_str} / "
-            f"CFG({self.cfg_scale_text:.1f}/{self.cfg_scale_caption:.1f}/{self.cfg_scale_speaker:.1f})"
+            f"CFG(T:{self.cfg_scale_text:.1f}/St:{self.cfg_scale_style:.1f}/Tag:{self.cfg_scale_tag:.1f}/Sp:{self.cfg_scale_speaker:.1f})"
         )
 
 
@@ -249,6 +273,7 @@ class SettingPresetManager:
         voice_preset_id: str | None,
         style_name: str = "通常",
         apply_note_transforms: bool = True,
+        voice_caption: str | None = None,
         normal_caption: str | None = None,
         moaning_caption: str | None = None,
         caption_override: str = "",
@@ -258,6 +283,9 @@ class SettingPresetManager:
         num_steps: int = 0,
         cfg_scale_text: float = 3.0,
         cfg_scale_caption: float = 3.0,
+        cfg_scale_voice: float = 3.0,
+        cfg_scale_style: float = 5.0,
+        cfg_scale_tag: float = 5.0,
         cfg_scale_speaker: float = 5.0,
         notes: str | None = None,
         setting_id: str | None = None,
@@ -300,6 +328,11 @@ class SettingPresetManager:
                 else (base_voice.moaning_caption if base_voice is not None else DEFAULT_MOANING_CAPTION)
             )
         )
+        eff_voice_cap = (
+            voice_caption.strip()
+            if voice_caption is not None
+            else (existing.voice_caption if existing is not None else "")
+        )
         eff_notes = (
             notes.strip()
             if notes is not None
@@ -316,6 +349,7 @@ class SettingPresetManager:
             voice_preset_id=voice_preset_id.strip() if (voice_preset_id and voice_preset_id.strip()) else None,
             style_name=style_name or "通常",
             apply_note_transforms=bool(apply_note_transforms),
+            voice_caption=eff_voice_cap,
             normal_caption=eff_normal,
             moaning_caption=eff_moaning,
             caption_override=(caption_override or "").strip(),
@@ -325,11 +359,97 @@ class SettingPresetManager:
             num_steps=max(0, int(num_steps or 0)),
             cfg_scale_text=float(cfg_scale_text),
             cfg_scale_caption=float(cfg_scale_caption),
+            cfg_scale_voice=float(cfg_scale_voice),
+            cfg_scale_style=float(cfg_scale_style),
+            cfg_scale_tag=float(cfg_scale_tag),
             cfg_scale_speaker=float(cfg_scale_speaker),
+            engine_generation="v5",
             notes=eff_notes,
             aliases=aliases,
         )
         return self.save_preset(preset), created_new
+
+    @staticmethod
+    def list_legacy_presets(legacy_dir: str | Path) -> list[SettingPreset]:
+        """Read-only scan of v4 setting_presets directory for safe v4 -> v5 migration."""
+        ldir = Path(legacy_dir)
+        if not ldir.is_dir():
+            return []
+        found: dict[str, SettingPreset] = {}
+        for path in sorted(ldir.rglob("*.json")):
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or "setting_id" not in raw:
+                    continue
+                preset = SettingPreset.from_dict(raw)
+            except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+                continue
+            found[preset.setting_id] = preset
+        return sorted(found.values(), key=lambda p: (p.display_name, p.setting_id))
+
+    def import_from_legacy(
+        self,
+        legacy_preset: SettingPreset,
+        *,
+        new_display_name: str | None = None,
+        overwrite_same_name: bool = False,
+    ) -> tuple[SettingPreset, bool]:
+        """Convert and copy a v4 SettingPreset into the v5 store without modifying the v4 file."""
+        target_name = (new_display_name or "").strip() or legacy_preset.display_name
+        mapped_style = V4_TO_V5_STYLE_MAP.get(legacy_preset.style_name, "通常")
+        # Preserve intentionally raised v4 caption CFG (e.g. oho 7.0/9.5), otherwise use v5 default 5.0
+        eff_style_cfg = (
+            float(legacy_preset.cfg_scale_caption)
+            if abs(float(legacy_preset.cfg_scale_caption) - 3.0) > 1e-6
+            else 5.0
+        )
+        migrated_note = legacy_preset.notes.strip()
+        marker = "[v4インポート]"
+        if marker not in migrated_note:
+            migrated_note = f"{marker} {migrated_note}".strip()
+
+        return self.upsert_preset(
+            display_name=target_name,
+            voice_preset_id=legacy_preset.voice_preset_id,
+            style_name=mapped_style,
+            apply_note_transforms=legacy_preset.apply_note_transforms,
+            voice_caption="",
+            normal_caption=legacy_preset.normal_caption,
+            moaning_caption=legacy_preset.moaning_caption,
+            caption_override=legacy_preset.caption_override,
+            seed=legacy_preset.seed,
+            truncation_factor=legacy_preset.truncation_factor,
+            duration_scale=legacy_preset.duration_scale,
+            num_steps=legacy_preset.num_steps,
+            cfg_scale_text=legacy_preset.cfg_scale_text,
+            cfg_scale_caption=legacy_preset.cfg_scale_caption,
+            cfg_scale_voice=3.0,
+            cfg_scale_style=eff_style_cfg,
+            cfg_scale_tag=5.0,
+            cfg_scale_speaker=legacy_preset.cfg_scale_speaker,
+            notes=migrated_note,
+            overwrite_same_name=overwrite_same_name,
+        )
+
+    def import_all_from_legacy(
+        self,
+        legacy_dir: str | Path,
+        *,
+        overwrite_same_name: bool = False,
+    ) -> tuple[list[SettingPreset], list[str]]:
+        """Batch-import v4 setting presets into v5 store. Returns (imported, skipped_names)."""
+        legacy_list = self.list_legacy_presets(legacy_dir)
+        imported: list[SettingPreset] = []
+        skipped: list[str] = []
+        for lp in legacy_list:
+            if not overwrite_same_name and self.find_by_display_name(lp.display_name) is not None:
+                skipped.append(lp.display_name)
+                continue
+            saved, _ = self.import_from_legacy(lp, overwrite_same_name=overwrite_same_name)
+            imported.append(saved)
+        return imported, skipped
 
     def delete_preset(self, setting_id: str) -> bool:
         """Delete a SettingPreset file from Drive and remove from registry."""

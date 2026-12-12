@@ -25,10 +25,12 @@ from .gpu_profile import (
 
 @dataclass
 class SynthesizeParams:
-    """Normalized synthesis parameters for one chunk or one-shot request."""
+    """Normalized synthesis parameters for one chunk or one-shot request (Irodori-TTS v5)."""
 
     text: str
     caption: str | None = None
+    voice_caption: str | None = None
+    style_caption: str | None = None
     ref_wavs: list[Path] | None = None
     ref_latent: Path | None = None
     no_ref: bool = False
@@ -37,9 +39,26 @@ class SynthesizeParams:
     num_steps: int | None = None
     duration_scale: float = 1.0
     cfg_scale_text: float = 3.0
-    cfg_scale_caption: float = 3.0
+    cfg_scale_caption: float | None = None
+    cfg_scale_voice: float = 3.0
+    cfg_scale_style: float = 5.0
+    cfg_scale_tag: float = 5.0
     cfg_scale_speaker: float = 5.0
     max_ref_seconds: float | None = 120.0
+
+    def resolved_style_caption(self) -> str | None:
+        raw = self.style_caption if self.style_caption is not None else self.caption
+        return raw.strip() if (raw and raw.strip()) else None
+
+    def resolved_voice_caption(self, *, has_ref: bool, is_meanflow: bool = False) -> str | None:
+        if has_ref or is_meanflow:
+            return None
+        return self.voice_caption.strip() if (self.voice_caption and self.voice_caption.strip()) else None
+
+    def resolved_cfg_scale_style(self) -> float:
+        if self.cfg_scale_caption is not None and abs(float(self.cfg_scale_style) - 5.0) < 1e-6:
+            return float(self.cfg_scale_caption)
+        return float(self.cfg_scale_style)
 
 
 @dataclass
@@ -215,7 +234,7 @@ class IrodoriTTSEngine(BaseTTSEngine):
         self.load()
         assert self._runtime is not None
         import torch
-        from irodori_tts.inference_runtime import _load_audio
+        from irodori_tts.audio_io import load_audio
 
         max_ref_latent_steps = None
         if max_ref_seconds > 0:
@@ -231,7 +250,7 @@ class IrodoriTTSEngine(BaseTTSEngine):
         pieces: list[torch.Tensor] = []
         with torch.inference_mode():
             for path in clip_paths:
-                wav, sr = _load_audio(path)
+                wav, sr = load_audio(path)
                 if len(clip_paths) == 1 and max_ref_seconds > 0:
                     max_samples = max(1, int(max_ref_seconds * float(sr)))
                     if wav.shape[1] > max_samples:
@@ -276,27 +295,34 @@ class IrodoriTTSEngine(BaseTTSEngine):
         from irodori_tts.inference_runtime import SamplingRequest, save_wav
 
         t0 = time.perf_counter()
-        use_ref_latent = str(params.ref_latent) if params.ref_latent is not None else None
+        use_ref_latent = str(params.ref_latent) if (not params.no_ref and params.ref_latent is not None) else None
         use_ref_wavs = (
             [str(p) for p in params.ref_wavs]
-            if (use_ref_latent is None and params.ref_wavs)
+            if (not params.no_ref and use_ref_latent is None and params.ref_wavs)
             else None
         )
-        no_ref = bool(params.no_ref or (use_ref_latent is None and not use_ref_wavs))
+        has_ref = bool(use_ref_latent or use_ref_wavs)
+        eff_voice_caption = params.resolved_voice_caption(
+            has_ref=has_ref, is_meanflow=self.profile.is_meanflow
+        )
+        eff_style_caption = params.resolved_style_caption()
+        eff_cfg_style = params.resolved_cfg_scale_style()
 
         num_steps = params.num_steps if params.num_steps is not None else self.profile.default_steps
         req = SamplingRequest(
             text=params.text,
-            caption=params.caption if (params.caption and params.caption.strip()) else None,
+            voice_caption=eff_voice_caption,
+            style_caption=eff_style_caption,
             ref_latent=use_ref_latent,
             ref_wavs=use_ref_wavs,
-            no_ref=no_ref,
             seed=int(params.seed),
             truncation_factor=None if self.profile.is_meanflow else params.truncation_factor,
             num_steps=num_steps,
             duration_scale=float(params.duration_scale),
             cfg_scale_text=float(params.cfg_scale_text),
-            cfg_scale_caption=float(params.cfg_scale_caption),
+            cfg_scale_voice=float(params.cfg_scale_voice),
+            cfg_scale_style=eff_cfg_style,
+            cfg_scale_tag=float(params.cfg_scale_tag),
             cfg_scale_speaker=float(params.cfg_scale_speaker),
             max_ref_seconds=params.max_ref_seconds,
         )
@@ -368,10 +394,17 @@ class MockTTSEngine(BaseTTSEngine):
     ) -> SynthesizeOutput:
         self.load(log_fn=log_fn)
         t0 = time.perf_counter()
+        has_ref = bool(not params.no_ref and (params.ref_latent or params.ref_wavs))
+        eff_voice_cap = params.resolved_voice_caption(
+            has_ref=has_ref, is_meanflow=self.profile.is_meanflow
+        )
+        eff_style_cap = params.resolved_style_caption()
+        eff_cfg_style = params.resolved_cfg_scale_style()
         key_str = "|".join(
             [
                 params.text,
-                params.caption or "",
+                eff_voice_cap or "",
+                eff_style_cap or "",
                 str(params.ref_latent or ""),
                 ",".join(str(p) for p in (params.ref_wavs or [])),
                 str(params.seed),
@@ -379,7 +412,9 @@ class MockTTSEngine(BaseTTSEngine):
                 f"{float(params.duration_scale):.4f}",
                 str(params.num_steps or ""),
                 f"{float(params.cfg_scale_text):.4f}",
-                f"{float(params.cfg_scale_caption):.4f}",
+                f"{float(params.cfg_scale_voice):.4f}",
+                f"{eff_cfg_style:.4f}",
+                f"{float(params.cfg_scale_tag):.4f}",
                 f"{float(params.cfg_scale_speaker):.4f}",
                 self.profile.hf_checkpoint,
             ]

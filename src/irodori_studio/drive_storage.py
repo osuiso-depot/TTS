@@ -12,53 +12,88 @@ from typing import Any
 import yaml
 
 DEFAULT_DRIVE_ROOT = Path("/content/drive/MyDrive/IrodoriTTS")
+ENGINE_GENERATION = "v5"
 
 
 @dataclass(frozen=True)
 class DriveLayout:
-    """Canonical directory layout inside Google Drive (or local staging directory)."""
+    """Canonical directory layout inside Google Drive (or local staging directory).
+
+    Shared assets (voice presets + DACVAE latents, R18 dictionaries, projects, outputs)
+    live at the root so they can be reused across Irodori-TTS generations without copying.
+    Generation-specific assets (v5+ setting presets, snapshots) live under ``engines/<gen>/``
+    or carry a generation suffix so v4 and v5+ coexist cleanly.
+    """
 
     root: Path
     hf_cache: Path
     env_cache: Path
     presets: Path
     setting_presets: Path
+    legacy_v4_setting_presets: Path
+    engines_root: Path
+    engine_dir: Path
     config: Path
     projects: Path
     outputs: Path
     oneshot_outputs: Path
     batch_outputs: Path
+    engine_gen: str = ENGINE_GENERATION
 
     @classmethod
-    def from_root(cls, root: str | Path) -> DriveLayout:
+    def from_root(cls, root: str | Path, *, engine_gen: str = ENGINE_GENERATION) -> DriveLayout:
         base = Path(root).expanduser().resolve()
+        gen = (engine_gen or ENGINE_GENERATION).strip()
         outputs = base / "outputs"
+        engines_root = base / "engines"
+        engine_dir = engines_root / gen
+        legacy_v4_sp = base / "setting_presets"
+        sp_dir = legacy_v4_sp if gen == "v4" else (engine_dir / "setting_presets")
         return cls(
             root=base,
             hf_cache=base / "hf_cache",
             env_cache=base / "env_cache",
             presets=base / "presets",
-            setting_presets=base / "setting_presets",
+            setting_presets=sp_dir,
+            legacy_v4_setting_presets=legacy_v4_sp,
+            engines_root=engines_root,
+            engine_dir=engine_dir,
             config=base / "config",
             projects=base / "projects",
             outputs=outputs,
             oneshot_outputs=outputs / "oneshot",
             batch_outputs=outputs / "batches",
+            engine_gen=gen,
         )
+
+    @property
+    def hf_snapshot_path(self) -> Path:
+        if self.engine_gen == "v4":
+            return self.hf_cache / "hf_models_cache.tar"
+        return self.hf_cache / f"hf_models_{self.engine_gen}.tar"
+
+    def env_snapshot_path(self, lock_hash: str, extra: str = "cu128") -> Path:
+        if self.engine_gen == "v4":
+            return self.env_cache / f"irodori_env_{extra}_{lock_hash}.tar"
+        return self.env_cache / f"irodori_env_{self.engine_gen}_{extra}_{lock_hash}.tar"
 
 
 def ensure_layout(
     root: str | Path,
     *,
     template_dir: str | Path | None = None,
+    engine_gen: str = ENGINE_GENERATION,
 ) -> DriveLayout:
     """Create persistent directory tree and seed missing config files from safe templates."""
-    layout = DriveLayout.from_root(root)
+    layout = DriveLayout.from_root(root, engine_gen=engine_gen)
     for folder in (
         layout.root,
         layout.hf_cache,
         layout.env_cache,
         layout.presets,
+        layout.legacy_v4_setting_presets,
+        layout.engines_root,
+        layout.engine_dir,
         layout.setting_presets,
         layout.config,
         layout.projects,
@@ -76,6 +111,7 @@ def ensure_layout(
                 "moaning_lexicon.sample.yaml": "moaning_lexicon.yaml",
                 "ignore_symbols.yaml": "ignore_symbols.yaml",
                 "caption_presets.yaml": "caption_presets.yaml",
+                "style_presets_v5.yaml": "style_presets_v5.yaml",
             }
             for src_name, dst_name in mapping.items():
                 src = tdir / src_name
@@ -137,81 +173,84 @@ class UserDictionaries:
             moaning_lexicon=[],
             ignore_symbols=["♡", "♥", "❤", "💕", "★", "☆", "♪", "♫"],
             caption_presets={
-                "default_normal_caption": "若い女性の声。落ち着いた自然なトーンで、近い距離感で話す。",
+                "default_voice_caption": "若い女性の声。澄んでいて自然で、近い距離感の声質。",
+                "default_normal_caption": "落ち着いた自然な話し方。一定のペースで明瞭に、近い距離感で話す。",
                 "moaning_caption_templates": {
-                    "common": "若い女性の声。息を乱し、熱っぽく潤んだ響きで、快感に声を震わせながら喘ぐように話す。",
-                    "husky": "若い女性の声。中くらいからやや低め。掠れた息づかいが混じり、震える声で、抑えきれない喘ぎを漏らすように話す。",
-                    "oho_mature": "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。",
+                    "common": "息を乱し、熱っぽく潤んだ響きで、快感に声を震わせながら喘ぐように話す。",
+                    "husky": "掠れた息づかいが混じり、震える声で、抑えきれない喘ぎを漏らすように話す。",
+                    "oho_mature": "喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。",
                 },
                 "oneshot_style_presets": {
                     "通常": {
                         "mode": "normal",
-                        "pattern_mode": "normal",
-                        "prefix_emoji": "",
-                        "suffix_emoji": "",
+                        "pattern_mode": "v5_tag",
+                        "prefix_tag": "[calm, natural]",
+                        "suffix_tag": "",
+                        "wrap_scope_tag": "",
                         "caption_override": "",
                         "recommended_params": {
                             "apply_note_transforms": True,
                             "truncation_factor": 0.85,
                             "duration_scale": 1.0,
                             "cfg_scale_text": 3.0,
-                            "cfg_scale_caption": 3.0,
+                            "cfg_scale_voice": 3.0,
+                            "cfg_scale_style": 5.0,
+                            "cfg_scale_tag": 5.0,
                             "cfg_scale_speaker": 5.0,
                         },
                     },
-                    "喘ぎ（パターンC）": {
+                    "喘ぎ（v5タグ）": {
                         "mode": "moaning",
-                        "pattern_mode": "moaning_c",
-                        "prefix_emoji": "🥵",
-                        "suffix_emoji": "🥵",
-                        "caption_override": "",
+                        "pattern_mode": "v5_tag",
+                        "prefix_tag": "[breathy, panting, aroused]",
+                        "suffix_tag": "[soft exhale]",
+                        "wrap_scope_tag": "",
+                        "caption_override": "息を乱し、熱っぽく潤んだ響きで、快感に声を震わせながら喘ぐように話す。",
                         "recommended_params": {
                             "apply_note_transforms": True,
-                            "truncation_factor": 0.85,
-                            "duration_scale": 1.0,
+                            "truncation_factor": 0.90,
+                            "duration_scale": 1.05,
                             "cfg_scale_text": 3.0,
-                            "cfg_scale_caption": 3.0,
+                            "cfg_scale_voice": 3.0,
+                            "cfg_scale_style": 5.5,
+                            "cfg_scale_tag": 6.0,
                             "cfg_scale_speaker": 5.0,
                         },
                     },
-                    "おほ声（ハイブリッドE型）": {
+                    "おほ声（v5強吐息）": {
                         "mode": "oho",
-                        "pattern_mode": "oho_hybrid",
+                        "pattern_mode": "v5_tag",
                         "preserve_expressive_marks": True,
-                        "prefix_emoji": "💥🥵",
-                        "suffix_emoji": "💥🥵",
-                        "caption_override": "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。",
+                        "prefix_tag": "[heavy breathing, trembling, ecstatic moan]",
+                        "suffix_tag": "[shaky exhale]",
+                        "wrap_scope_tag": "",
+                        "caption_override": "喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。",
                         "recommended_params": {
                             "apply_note_transforms": True,
                             "truncation_factor": 0.95,
-                            "duration_scale": 1.0,
-                            "cfg_scale_text": 3.0,
-                            "cfg_scale_caption": 7.0,
-                            "cfg_scale_speaker": 5.0,
-                        },
-                    },
-                    "おほ声（高音キャラ補正）": {
-                        "mode": "oho",
-                        "pattern_mode": "oho_hybrid",
-                        "preserve_expressive_marks": True,
-                        "prefix_emoji": "💥🥵",
-                        "suffix_emoji": "💥🥵",
-                        "caption_override": "成熟した女性の声。やや低めで掠れて濁った声質。喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。",
-                        "recommended_params": {
-                            "apply_note_transforms": True,
-                            "truncation_factor": 0.98,
                             "duration_scale": 1.05,
                             "cfg_scale_text": 3.0,
-                            "cfg_scale_caption": 9.5,
-                            "cfg_scale_speaker": 3.5,
+                            "cfg_scale_voice": 3.0,
+                            "cfg_scale_style": 7.0,
+                            "cfg_scale_tag": 7.0,
+                            "cfg_scale_speaker": 4.5,
                         },
                     },
                     "囁き（耳元）": {
                         "mode": "normal",
-                        "pattern_mode": "normal",
-                        "prefix_emoji": "👂",
-                        "suffix_emoji": "",
-                        "caption_override": "若い女性の声。耳元でささやくような、近い距離感の吐息混じりの声で話す。",
+                        "pattern_mode": "v5_tag",
+                        "prefix_tag": "[intimate, soft breathy]",
+                        "suffix_tag": "",
+                        "wrap_scope_tag": "whisper",
+                        "caption_override": "耳元で囁くような、近い距離感の吐息混じりの声で優しく話す。",
+                    },
+                    "タグなし（そのまま）": {
+                        "mode": "normal",
+                        "pattern_mode": "raw",
+                        "prefix_tag": "",
+                        "suffix_tag": "",
+                        "wrap_scope_tag": "",
+                        "caption_override": "",
                     },
                 },
             },
@@ -249,7 +288,8 @@ def load_user_dictionaries(config_dir: str | Path) -> UserDictionaries:
     else:
         symbols = list(defaults.ignore_symbols)
 
-    cap_data = _read_yaml_safe(cdir / "caption_presets.yaml")
+    v5_style_path = cdir / "style_presets_v5.yaml"
+    cap_data = _read_yaml_safe(v5_style_path) if v5_style_path.is_file() else _read_yaml_safe(cdir / "caption_presets.yaml")
     captions: dict[str, Any] = {
         k: (dict(v) if isinstance(v, dict) else v)
         for k, v in defaults.caption_presets.items()
@@ -306,7 +346,7 @@ def save_user_dictionaries(config_dir: str | Path, dicts: UserDictionaries) -> N
         ),
         encoding="utf-8",
     )
-    (cdir / "caption_presets.yaml").write_text(
+    (cdir / "style_presets_v5.yaml").write_text(
         yaml.safe_dump(
             dicts.caption_presets,
             allow_unicode=True,
@@ -330,8 +370,13 @@ def compute_chunk_cache_key(
     cfg_scale_text: float = 3.0,
     cfg_scale_caption: float = 3.0,
     cfg_scale_speaker: float = 5.0,
+    voice_caption: str = "",
+    style_caption: str = "",
+    cfg_scale_voice: float = 3.0,
+    cfg_scale_style: float = 5.0,
+    cfg_scale_tag: float = 5.0,
 ) -> str:
-    """Deterministic cache key for idempotent chunk generation (note Section 7)."""
+    """Deterministic cache key for idempotent chunk generation (note Section 7 + v5 controls)."""
     parts = [
         checkpoint,
         speaker,
@@ -357,6 +402,23 @@ def compute_chunk_cache_key(
                 f"cfgt={float(cfg_scale_text):.4f}",
                 f"cfgc={float(cfg_scale_caption):.4f}",
                 f"cfgs={float(cfg_scale_speaker):.4f}",
+            ]
+        )
+    has_v5_controls = (
+        bool(voice_caption.strip())
+        or bool(style_caption.strip())
+        or abs(float(cfg_scale_voice) - 3.0) > 1e-6
+        or abs(float(cfg_scale_style) - 5.0) > 1e-6
+        or abs(float(cfg_scale_tag) - 5.0) > 1e-6
+    )
+    if has_v5_controls:
+        parts.extend(
+            [
+                f"vcap={voice_caption.strip()}",
+                f"scap={style_caption.strip()}",
+                f"cfgv={float(cfg_scale_voice):.4f}",
+                f"cfgst={float(cfg_scale_style):.4f}",
+                f"cfgtag={float(cfg_scale_tag):.4f}",
             ]
         )
     payload = "|".join(parts)

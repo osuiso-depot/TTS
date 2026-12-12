@@ -235,7 +235,7 @@ def test_oneshot_and_batch_apply_setting_preset_params_and_cache_invalidation(tm
     os_moan = run_oneshot(
         text="あっ、やめて",
         preset_id=vp_b.preset_id,
-        style_name="喘ぎ（パターンC）",
+        style_name="喘ぎ（v5タグ）",
         export_format="wav",
         engine=engine,
         preset_manager=pm,
@@ -245,8 +245,25 @@ def test_oneshot_and_batch_apply_setting_preset_params_and_cache_invalidation(tm
         setting_preset_manager=spm,
         seed=sp.seed,
     )
-    assert os_moan.effective_caption == "楓の喘ぎキャプション"
-    assert "🥵" in os_moan.synthesis_text
+    assert "[breathy, panting, aroused]" in os_moan.synthesis_text
+    assert "[soft exhale]" in os_moan.synthesis_text
+
+    # Voice Design (no reference audio) uses voice_caption + style_caption
+    os_design = run_oneshot(
+        text="こんにちは",
+        preset_id=None,
+        style_name="通常",
+        export_format="wav",
+        engine=engine,
+        preset_manager=pm,
+        layout=layout,
+        dicts=dicts,
+        voice_caption_override="明るい若い女性の声。",
+        style_caption_override="元気に話す。",
+    )
+    assert os_design.effective_voice_caption == "明るい若い女性の声。"
+    assert os_design.effective_style_caption == "元気に話す。"
+    assert "[calm, natural]" in os_design.synthesis_text
 
     # 2. Cache key backward compatibility vs custom parameter busting
     key_legacy_default = compute_chunk_cache_key(
@@ -395,6 +412,55 @@ def test_cli_extract_auto_discovers_setting_presets(tmp_path: Path) -> None:
     assert loaded.speakers["オリキャラ_凛"].cfg_scale_speaker == 6.0
 
 
+def test_v4_to_v5_setting_preset_import_non_destructive(tmp_path: Path) -> None:
+    """v4 setting presets in Drive/setting_presets/ can be safely copied & converted to v5 without mutating v4."""
+    layout = ensure_layout(tmp_path / "IrodoriTTS")
+    v4_file = layout.legacy_v4_setting_presets / "legacy_sakura.json"
+    v4_payload = {
+        "setting_id": "legacy_sakura",
+        "display_name": "桜（v4版）",
+        "voice_preset_id": "amakano_hijiri",
+        "style_name": "おほ声（高音キャラ補正）",
+        "apply_note_transforms": True,
+        "normal_caption": "落ち着いた声",
+        "moaning_caption": "喘ぎ声",
+        "caption_override": "",
+        "seed": 123,
+        "truncation_factor": 0.95,
+        "duration_scale": 1.1,
+        "num_steps": 0,
+        "cfg_scale_text": 3.0,
+        "cfg_scale_caption": 9.5,
+        "cfg_scale_speaker": 3.5,
+        "notes": "お気に入り",
+    }
+    raw_before = json.dumps(v4_payload, ensure_ascii=False, indent=2)
+    v4_file.write_text(raw_before, encoding="utf-8")
+
+    spm_v5 = SettingPresetManager(layout.setting_presets)
+    assert len(spm_v5.list_presets()) == 0
+
+    imported, skipped = spm_v5.import_all_from_legacy(layout.legacy_v4_setting_presets)
+    assert len(imported) == 1
+    assert skipped == []
+    migrated = imported[0]
+    assert migrated.display_name == "桜（v4版）"
+    assert migrated.voice_preset_id == "amakano_hijiri"
+    assert migrated.style_name == "おほ声（v5強吐息）"
+    assert migrated.cfg_scale_style == 9.5
+    assert migrated.cfg_scale_tag == 5.0
+    assert migrated.engine_generation == "v5"
+    assert "[v4インポート]" in migrated.notes
+
+    # Original v4 file untouched
+    assert v4_file.read_text(encoding="utf-8") == raw_before
+
+    # Second batch import skips already-imported preset
+    imported2, skipped2 = spm_v5.import_all_from_legacy(layout.legacy_v4_setting_presets)
+    assert imported2 == []
+    assert skipped2 == ["桜（v4版）"]
+
+
 def test_gradio_ui_setting_preset_save_restore_edit_and_batch_flow() -> None:
     """End-to-end Gradio Client test: Tab 1 save & restore -> Tab 3 edit -> Tab 2 apply & verify."""
     drive_base = REPO_ROOT / ".pytest_cache" / "setting_preset_ui_e2e"
@@ -429,7 +495,7 @@ def test_gradio_ui_setting_preset_save_restore_edit_and_batch_flow() -> None:
         try:
             client = Client(url, verbose=False)
 
-            # 1. Save a SettingPreset from Tab 1 with custom speed, seed, CFG, and caption override
+            # 1. Save a SettingPreset from Tab 1 with custom speed, seed, v5 CFGs, and caption override
             save_res = client.predict(
                 "オリキャラ_桜",
                 "少しゆっくりお姉さん",
@@ -441,9 +507,12 @@ def test_gradio_ui_setting_preset_save_restore_edit_and_batch_flow() -> None:
                 1.20,
                 16,
                 4.0,
-                4.5,
+                6.5,
+                7.5,
                 7.0,
+                3.5,
                 "落ち着いた低めの若い女性の声。ゆっくり優しく話す。",
+                "大人の女性の声質。",
                 "",
                 api_name="/_on_os_save_setting_preset",
             )
@@ -463,17 +532,21 @@ def test_gradio_ui_setting_preset_save_restore_edit_and_batch_flow() -> None:
             assert abs(float(restored[6]) - 1.20) < 1e-6  # duration_scale
             assert int(restored[7]) == 16  # num_steps
             assert abs(float(restored[8]) - 4.0) < 1e-6  # cfg_scale_text
-            assert abs(float(restored[9]) - 4.5) < 1e-6  # cfg_scale_caption
-            assert abs(float(restored[10]) - 7.0) < 1e-6  # cfg_scale_speaker
-            assert restored[11] == "落ち着いた低めの若い女性の声。ゆっくり優しく話す。"
-            assert restored[12] == "オリキャラ_桜"
-            assert restored[13] == "少しゆっくりお姉さん"
+            assert abs(float(restored[9]) - 6.5) < 1e-6  # cfg_scale_style
+            assert abs(float(restored[10]) - 7.5) < 1e-6  # cfg_scale_tag
+            assert abs(float(restored[11]) - 7.0) < 1e-6  # cfg_scale_speaker
+            assert abs(float(restored[12]) - 3.5) < 1e-6  # cfg_scale_voice
+            assert restored[13] == "落ち着いた低めの若い女性の声。ゆっくり優しく話す。"
+            assert restored[14] == "大人の女性の声質。"
+            assert restored[15] == "オリキャラ_桜"
+            assert restored[16] == "少しゆっくりお姉さん"
 
             # 3. Edit advanced parameters in Tab 3 Setting Preset manager
             edit_res = client.predict(
                 saved_id,
                 "オリキャラ_桜",
                 p2.preset_id,
+                "編集後のVoice Caption",
                 "編集後の通常キャプション",
                 "編集後の喘ぎキャプション",
                 "",
@@ -485,15 +558,20 @@ def test_gradio_ui_setting_preset_save_restore_edit_and_batch_flow() -> None:
                 1.10,
                 12,
                 3.5,
-                3.5,
+                5.5,
+                6.0,
                 6.5,
+                3.0,
                 api_name="/_on_sp_save",
             )
             assert "上書き保存" in edit_res[1]
             reloaded_sp = spm.get_preset(saved_id)
             assert reloaded_sp.seed == 888
             assert reloaded_sp.duration_scale == 1.10
+            assert reloaded_sp.voice_caption == "編集後のVoice Caption"
             assert reloaded_sp.moaning_caption == "編集後の喘ぎキャプション"
+            assert reloaded_sp.cfg_scale_style == 5.5
+            assert reloaded_sp.cfg_scale_tag == 6.0
 
             # 4. Tab 2: Extract novel with SettingPreset as default speaker
             extract_res = client.predict(

@@ -1,0 +1,136 @@
+# Irodori-TTS v5 スタイル・タグテンプレート (Drive/config/style_presets_v5.yaml)
+# v5では絵文字ではなく英語タグ ([...], <whisper> 等) と Style caption で演技を制御します。
+# 参照音声を使用する場合、Voice caption は排他となるため Style caption のみが適用されます。
+
+default_voice_caption: "若い女性の声。澄んでいて自然で、近い距離感の声質。"
+default_normal_caption: "落ち着いた自然な話し方。一定のペースで明瞭に、近い距離感で話す。"
+
+moaning_caption_templates:
+  common: "息を乱し、熱っぽく潤んだ響きで、快感に声を震わせながら喘ぐように話す。"
+  husky: "掠れた息づかいが混じり、震える声で、抑えきれない喘ぎを漏らすように話す。"
+  whisper: "耳元で囁くような吐息混じりの近い距離感で、甘く艶っぽく話す。"
+  intense: "呼吸が荒く切迫した吐息を漏らしながら、声を上ずらせて強く喘ぐように話す。"
+  oho_mature: "喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。"
+
+oneshot_style_presets:
+  通常:
+    mode: "normal"
+    pattern_mode: "v5_tag"
+    prefix_tag: "[calm, natural]"
+    suffix_tag: ""
+    wrap_scope_tag: ""
+    caption_override: ""
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.85
+      duration_scale: 1.0
+      cfg_scale_text: 3.0
+      cfg_scale_voice: 3.0
+      cfg_scale_style: 5.0
+      cfg_scale_tag: 5.0
+      cfg_scale_speaker: 5.0
+  喘ぎ（v5タグ）:
+    mode: "moaning"
+    pattern_mode: "v5_tag"
+    prefix_tag: "[breathy, panting, aroused]"
+    suffix_tag: "[soft exhale]"
+    wrap_scope_tag: ""
+    caption_override: "息を乱し、熱っぽく潤んだ響きで、快感に声を震わせながら喘ぐように話す。"
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.90
+      duration_scale: 1.05
+      cfg_scale_text: 3.0
+      cfg_scale_voice: 3.0
+      cfg_scale_style: 5.5
+      cfg_scale_tag: 6.0
+      cfg_scale_speaker: 5.0
+  おほ声（v5強吐息）:
+    mode: "oho"
+    pattern_mode: "v5_tag"
+    preserve_expressive_marks: true
+    prefix_tag: "[heavy breathing, trembling, ecstatic moan]"
+    suffix_tag: "[shaky exhale]"
+    wrap_scope_tag: ""
+    caption_override: "喉を鳴らす太めの吐息と熱っぽいうめきを混ぜ、呂律が回らないように力なく喘ぐように話す。"
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.95
+      duration_scale: 1.05
+      cfg_scale_text: 3.0
+      cfg_scale_voice: 3.0
+      cfg_scale_style: 7.0
+      cfg_scale_tag: 7.0
+      cfg_scale_speaker: 4.5
+  囁き（耳元）:
+    mode: "normal"
+    pattern_mode: "v5_tag"
+    prefix_tag: "[intimate, soft breathy]"
+    suffix_tag: ""
+    wrap_scope_tag: "whisper"
+    caption_override: "耳元で囁くような、近い距離感の吐息混じりの声で優しく話す。"
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.85
+      duration_scale: 1.05
+      cfg_scale_text: 3.0
+      cfg_scale_voice: 3.0
+      cfg_scale_style: 5.5
+      cfg_scale_tag: 5.5
+      cfg_scale_speaker: 5.0
+  吐息・脱力:
+    mode: "normal"
+    pattern_mode: "v5_tag"
+    prefix_tag: "[soft sigh, relaxed]"
+    suffix_tag: ""
+    wrap_scope_tag: ""
+    caption_override: "力を抜いた柔らかい吐息を混ぜて、気だるげにゆっくりと話す。"
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.85
+      duration_scale: 1.05
+      cfg_scale_text: 3.0
+      cfg_scale_voice: 3.0
+      cfg_scale_style: 5.0
+      cfg_scale_tag: 5.0
+      cfg_scale_speaker: 5.0
+  くすくす笑い:
+    mode: "normal"
+    pattern_mode: "v5_tag"
+    prefix_tag: "[soft breathy giggle, amused]"
+    suffix_tag: ""
+    wrap_scope_tag: ""
+    caption_override: "楽しそうに笑いをこらえながら、親しげに明るく話す。"
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.85
+      duration_scale: 1.0
+      cfg_scale_text: 3.0
+      cfg_scale_voice: 3.0
+      cfg_scale_style: 5.0
+      cfg_scale_tag: 5.5
+      cfg_scale_speaker: 5.0
+  ナレーション（落ち着き）:
+    mode: "normal"
+    pattern_mode: "v5_tag"
+    prefix_tag: "[calm, measured narration]"
+    suffix_tag: ""
+    wrap_scope_tag: ""
+    caption_override: "落ち着いた丁寧なナレーション。一定のペースで明瞭に語る。"
+    recommended_params:
+      apply_note_transforms: true
+      truncation_factor: 0.85
+      duration_scale: 1.0
+      cfg_scale_text: 3.0
+      cfg_scale_voice: 3.0
+      cfg_scale_style: 4.5
+      cfg_scale_tag: 4.5
+      cfg_scale_speaker: 5.0
+  タグなし（そのまま）:
+    mode: "normal"
+    pattern_mode: "raw"
+    prefix_tag: ""
+    suffix_tag: ""
+    wrap_scope_tag: ""
+    caption_override: ""
+

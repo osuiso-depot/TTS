@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from ..drive_storage import load_user_dictionaries
+from ..drive_storage import DriveLayout, load_user_dictionaries
 from ..preset_manager import PresetManager
 from ..setting_preset_manager import SettingPresetManager, voice_preset_to_speaker_spec
 from .extractor import extract_novel_to_job, rebuild_chunks_from_spans
@@ -29,9 +29,12 @@ def _load_speakers_from_presets(
 
     sp_dir = setting_presets_dir
     if sp_dir is None and presets_dir is not None:
-        sibling = presets_dir.parent / "setting_presets"
-        if sibling.is_dir():
-            sp_dir = sibling
+        v5_dir = DriveLayout.from_root(presets_dir.parent).setting_presets
+        legacy_dir = presets_dir.parent / "setting_presets"
+        if v5_dir.is_dir() and any(v5_dir.rglob("*.json")):
+            sp_dir = v5_dir
+        elif legacy_dir.is_dir():
+            sp_dir = legacy_dir
     if sp_dir is not None and sp_dir.is_dir():
         spm = SettingPresetManager(sp_dir)
         for sp in spm.list_presets():

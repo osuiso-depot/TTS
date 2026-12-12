@@ -38,29 +38,31 @@ from ..setting_preset_manager import (
 )
 from ..tts_engine import BaseTTSEngine, IrodoriTTSEngine, MockTTSEngine
 
-QUICK_EMOJIS: list[tuple[str, str]] = [
-    ("🥵", "喘ぎ・熱っぽさ"),
-    ("👅", "舐める音・湿り気"),
-    ("💋", "リップノイズ"),
-    ("👂", "耳元・囁き"),
-    ("😮‍💨", "吐息・脱力"),
-    ("🤭", "くすくす笑い"),
-    ("🌬️", "息切れ・荒い息"),
-    ("🥺", "震え声"),
-    ("🫣", "照れ・恥ずかしげ"),
-    ("😭", "泣き声・嗚咽"),
-    ("🫶", "優しく"),
-    ("⏸️", "間・沈黙"),
+# Irodori-TTS v5 frequent delivery / non-verbal inline tags (insert_text, button_label)
+V5_QUICK_TAGS: list[tuple[str, str]] = [
+    ("[pause]", "[pause] 間"),
+    ("[soft inhalation]", "吸気"),
+    ("[soft exhale]", "吐息"),
+    ("[soft breathy giggle]", "くすくす笑い"),
+    ("[breathy, panting, aroused]", "喘ぎ・熱っぽさ"),
+    ("[heavy breathing, trembling]", "荒い息・震え"),
+    ("[intimate, soft breathy]", "耳元・親密"),
+    ("[hesitant, shy]", "照れ・ためらい"),
+    ("[gentle, reassuring]", "優しく"),
+    ("[tearful, trembling]", "涙声・震え"),
+    ("[amused]", "楽しげ"),
+    ("[calm, measured narration]", "落ち着き朗読"),
 ]
 
-# Empirically verified Hybrid E-pattern building blocks (insert_text, button_label)
-OHO_QUICK_TOKENS: list[tuple[str, str]] = [
-    ("💥", "💥 勢い"),
-    ("💥🥵", "💥🥵 オホ頭尾"),
-    ("💋💋", "💋💋 湿り台詞"),
-    ("😭🥺", "😭🥺 震え台詞"),
-    ("お゛", "お゛ 濁点母音"),
-    ("\u3000", "␣ 全角間"),
+# Irodori-TTS v5 built-in 7 scoped span tags (open_close_template, button_label)
+V5_SCOPED_TAGS: list[tuple[str, str]] = [
+    ("<whisper></whisper>", "<whisper> 囁き"),
+    ("<soft></soft>", "<soft> 弱く"),
+    ("<slow></slow>", "<slow> ゆっくり"),
+    ("<fast></fast>", "<fast> 速く"),
+    ("<emphasis></emphasis>", "<emphasis> 強調"),
+    ("<stress></stress>", "<stress> アクセント"),
+    ("<forceful></forceful>", "<forceful> 力強く"),
 ]
 
 CUSTOM_CSS = """
@@ -309,11 +311,21 @@ def build_studio_app(
         choices = _unified_choices()
         return choices[0][1] if choices else None
 
+    def _os_voice_choices() -> list[tuple[str, str]]:
+        return _preset_choices() + [("（参照音声なし：Voice Design）", "")]
+
+    def _legacy_v4_choices() -> list[tuple[str, str]]:
+        legacy = SettingPresetManager.list_legacy_presets(layout.legacy_v4_setting_presets)
+        return [
+            (f"{p.display_name} ({p.voice_preset_id or '参照なし'})", p.setting_id)
+            for p in legacy
+        ]
+
     def _style_choices() -> list[str]:
         styles = _get_dicts().caption_presets.get("oneshot_style_presets", {})
         if isinstance(styles, dict) and styles:
             return list(styles.keys())
-        return ["通常", "喘ぎ（パターンC）", "囁き（耳元）"]
+        return ["通常", "喘ぎ（v5タグ）", "囁き（耳元）"]
 
     def _drive_project_choices() -> list[str]:
         if not layout.projects.is_dir():
@@ -323,27 +335,34 @@ def build_studio_app(
     def _header_md() -> str:
         voice_cnt = len(preset_manager.list_presets())
         setting_cnt = len(spm.list_presets())
+        v4_cnt = len(SettingPresetManager.list_legacy_presets(layout.legacy_v4_setting_presets))
         return (
-            "## 🎙️ Irodori-TTS Colab Studio\n"
+            f"## 🎙️ Irodori-TTS {layout.engine_gen} Colab Studio\n"
             f"**環境**: {engine.gpu.summary_text} ｜ **モデル**: `{engine.profile.label}` "
-            f"(`{engine.profile.model_precision}`) ｜ **ベース音声**: {voice_cnt}名 ｜ "
-            f"**設定プリセット**: {setting_cnt}件"
+            f"(`{engine.profile.model_precision}`) ｜ **ベース音声 (共有)**: {voice_cnt}名 ｜ "
+            f"**{layout.engine_gen}設定プリセット**: {setting_cnt}件（v4既存: {v4_cnt}件）"
         )
 
     def _setting_summary_md(sp: SettingPreset | None) -> str:
         if sp is None:
             return (
-                "ベース音声プリセットから自由に調整できます。"
-                "お気に入りの設定ができたら右側の保存欄から **設定プリセット** として保存してください。"
+                "ベース音声プリセット（v4/v5共有）から自由に調整できます。"
+                "お気に入りの設定ができたら右側の保存欄から **v5設定プリセット** として保存してください。"
             )
         notes_part = f" ｜ メモ: {sp.notes}" if sp.notes else ""
+        voice_cap_line = (
+            f"\n- Voice Caption (参照なし時): {sp.voice_caption}"
+            if sp.voice_caption.strip()
+            else ""
+        )
         return (
-            f"⭐ **設定プリセット適用中: `{sp.display_name}`**（{sp.summary_line(preset_manager)}）{notes_part}\n\n"
-            f"- 通常キャプション: {sp.normal_caption or '(未設定)'}\n"
-            f"- 喘ぎキャプション: {sp.moaning_caption or '(未設定)'}"
+            f"⭐ **v5設定プリセット適用中: `{sp.display_name}`**（{sp.summary_line(preset_manager)}）{notes_part}\n\n"
+            f"- 通常 Style Caption: {sp.normal_caption or '(未設定)'}\n"
+            f"- 喘ぎ Style Caption: {sp.moaning_caption or '(未設定)'}"
+            f"{voice_cap_line}"
         )
 
-    blocks_kwargs: dict[str, Any] = {"title": "Irodori-TTS Colab Studio"}
+    blocks_kwargs: dict[str, Any] = {"title": f"Irodori-TTS {layout.engine_gen} Colab Studio"}
     if "css" in inspect.signature(gr.Blocks.__init__).parameters:
         blocks_kwargs["css"] = CUSTOM_CSS
 
@@ -371,9 +390,9 @@ def build_studio_app(
 
                         with gr.Row():
                             os_preset = gr.Dropdown(
-                                label="🎤 ベース音声プリセット（声質ソース / テンプレート）",
-                                choices=_preset_choices(),
-                                value=_default_preset_id(),
+                                label="🎤 ベース音声プリセット（v4/v5共有・空欄でVoice Design）",
+                                choices=_os_voice_choices(),
+                                value=_default_preset_id() or "",
                                 interactive=True,
                                 scale=4,
                             )
@@ -391,13 +410,13 @@ def build_studio_app(
                             interactive=False,
                         )
                         os_text = gr.Textbox(
-                            label="読み上げテキスト",
-                            placeholder="任意のセリフや文章を入力してください（絵文字ボタンで演出を追加できます）",
+                            label="読み上げテキスト（v5インラインタグ [...] / <whisper> 等に対応）",
+                            placeholder="任意のセリフや文章を入力してください（下のタグボタンで演技・息遣いを挿入できます）",
                             lines=4,
                         )
                         with gr.Row():
                             os_style = gr.Dropdown(
-                                label="演出スタイル",
+                                label="演出スタイル（v5タグ＋Style Caption）",
                                 choices=_style_choices(),
                                 value=_style_choices()[0],
                                 scale=2,
@@ -414,35 +433,35 @@ def build_studio_app(
                                 scale=2,
                             )
 
-                        with gr.Accordion("✨ 絵文字・おほ声E型クイック挿入（Irodori公式対応）", open=False):
+                        with gr.Accordion("✨ v5 タグクイック挿入（自由タグ [...] / スコープタグ <tag>）", open=False):
                             with gr.Row():
-                                for emoji, desc in QUICK_EMOJIS[:6]:
-                                    btn = gr.Button(f"{emoji} {desc}", size="sm", elem_classes=["emoji-btn"])
+                                for tag_tok, desc in V5_QUICK_TAGS[:6]:
+                                    btn = gr.Button(desc, size="sm", elem_classes=["emoji-btn"])
                                     btn.click(
-                                        fn=lambda cur, em=emoji: (cur or "") + em,
+                                        fn=lambda cur, tok=tag_tok: (cur or "") + tok,
                                         inputs=[os_text],
                                         outputs=[os_text],
                                     )
                             with gr.Row():
-                                for emoji, desc in QUICK_EMOJIS[6:]:
-                                    btn = gr.Button(f"{emoji} {desc}", size="sm", elem_classes=["emoji-btn"])
+                                for tag_tok, desc in V5_QUICK_TAGS[6:]:
+                                    btn = gr.Button(desc, size="sm", elem_classes=["emoji-btn"])
                                     btn.click(
-                                        fn=lambda cur, em=emoji: (cur or "") + em,
+                                        fn=lambda cur, tok=tag_tok: (cur or "") + tok,
                                         inputs=[os_text],
                                         outputs=[os_text],
                                     )
                             with gr.Row():
-                                for token, label in OHO_QUICK_TOKENS:
+                                for scope_tok, label in V5_SCOPED_TAGS:
                                     btn = gr.Button(label, size="sm", elem_classes=["emoji-btn"])
                                     btn.click(
-                                        fn=lambda cur, tok=token: (cur or "") + tok,
+                                        fn=lambda cur, tok=scope_tok: (cur or "") + tok,
                                         inputs=[os_text],
                                         outputs=[os_text],
                                     )
 
-                        with gr.Accordion("⚙️ 詳細設定（バックエンド・上級者向け）", open=False):
+                        with gr.Accordion("⚙️ 詳細設定（v5 CFG・Voice/Style Caption・バックエンド）", open=False):
                             os_apply_note = gr.Checkbox(
-                                label="note前処理を適用（伏せ字置換・キス音👅・記号除去・オホ声/ちゅっ ※おほ声スタイル時は表現記号を保持）",
+                                label="テキスト前処理を適用（伏せ字置換・記号除去）",
                                 value=True,
                             )
                             with gr.Row():
@@ -461,16 +480,23 @@ def build_studio_app(
                                     step=0.05,
                                     value=1.0,
                                 )
-                            with gr.Row():
                                 os_steps = gr.Number(
                                     label="Sampling Steps (0=モデル既定)", value=0, precision=0
                                 )
+                            with gr.Row():
                                 os_cfg_text = gr.Slider(label="CFG Text", minimum=1.0, maximum=7.0, step=0.5, value=3.0)
-                                os_cfg_cap = gr.Slider(label="CFG Caption", minimum=1.0, maximum=12.0, step=0.5, value=3.0)
+                                os_cfg_cap = gr.Slider(label="CFG Style", minimum=1.0, maximum=12.0, step=0.5, value=5.0)
+                                os_cfg_tag = gr.Slider(label="CFG Tag", minimum=1.0, maximum=12.0, step=0.5, value=5.0)
                                 os_cfg_spk = gr.Slider(label="CFG Speaker", minimum=1.0, maximum=9.0, step=0.5, value=5.0)
+                                os_cfg_voice = gr.Slider(label="CFG Voice", minimum=1.0, maximum=9.0, step=0.5, value=3.0)
                             os_cap_override = gr.Textbox(
-                                label="キャプション手動上書き（空欄なら設定プリセット／ベース音声設定を使用）",
-                                placeholder="例: 若い女性の声。息を乱し、熱っぽく潤んだ響きで話す。",
+                                label="Style Caption 手動上書き（話し方・感情。空欄ならスタイル／プリセット既定値）",
+                                placeholder="例: 落ち着いた丁寧な話し方。一定のペースで明瞭に語る。",
+                                lines=2,
+                            )
+                            os_voice_cap_override = gr.Textbox(
+                                label="Voice Caption（参照音声なし時の Voice Design 用。参照音声あり時は自動スキップ）",
+                                placeholder="例: 若い女性の声。明るく澄んだ、やや高めの声質。",
                                 lines=2,
                             )
 
@@ -636,16 +662,30 @@ def build_studio_app(
             # ================================================================
             with gr.Tab("🎭 プリセット・辞書・環境設定"):
                 with gr.Accordion(
-                    "🎭 設定プリセット管理（オリジナルキャラ設定・詳細パラメータ統合）",
+                    "🎭 v5 設定プリセット管理（オリジナルキャラ設定・v4からのインポート）",
                     open=True,
                 ):
                     gr.Markdown(
-                        "ベース音声プリセット＋通常/喘ぎキャプション＋詳細設定（話速・Seed・Truncation・Steps・CFG等）を統合した"
-                        "キャラクター運用設定を編集・複製・削除できます。ワンショットタブから直接保存することも可能です。"
+                        "v5専用フォルダ（`engines/v5/setting_presets/`）でキャラクター運用設定を管理します。"
+                        "既存の v4 設定プリセットは変更せず、下のインポート欄から安全に複製・変換できます。"
                     )
+                    with gr.Group():
+                        gr.Markdown("#### 🔄 v4 設定プリセットから v5 へ複製インポート（元の v4 ファイルは変更しません）")
+                        with gr.Row():
+                            sp_v4_select = gr.Dropdown(
+                                label="インポート元の v4 設定プリセット (Drive/setting_presets/)",
+                                choices=_legacy_v4_choices(),
+                                value=_legacy_v4_choices()[0][1] if _legacy_v4_choices() else None,
+                                interactive=True,
+                                scale=5,
+                            )
+                            sp_v4_import_one_btn = gr.Button("📥 選択をv5へ取込", variant="secondary", scale=2)
+                            sp_v4_import_all_btn = gr.Button("📦 v4全件を一括取込", variant="secondary", scale=2)
+                        sp_v4_import_msg = gr.Markdown("")
+
                     with gr.Row():
                         sp_select = gr.Dropdown(
-                            label="編集する設定プリセット",
+                            label="編集する v5 設定プリセット",
                             choices=_sp_manage_choices(),
                             value=_default_sp_manage_id(),
                             interactive=True,
@@ -661,7 +701,7 @@ def build_studio_app(
                             )
                             with gr.Row():
                                 sp_voice_preset = gr.Dropdown(
-                                    label="ベース音声プリセット（声質ソース）",
+                                    label="ベース音声プリセット（声質ソース・空欄でVoice Design）",
                                     choices=_sp_voice_choices(),
                                     value=_default_preset_id() or "",
                                     interactive=True,
@@ -679,10 +719,15 @@ def build_studio_app(
                                 type="filepath",
                                 interactive=False,
                             )
-                            sp_normal_cap = gr.Textbox(label="通常キャプション", lines=2)
-                            sp_moan_cap = gr.Textbox(label="喘ぎ専用キャプション", lines=2)
+                            sp_voice_cap = gr.Textbox(
+                                label="Voice Caption（参照音声なし時の Voice Design 用）",
+                                placeholder="例: 若い女性の声。明るく澄んだ声質。",
+                                lines=2,
+                            )
+                            sp_normal_cap = gr.Textbox(label="通常 Style Caption", lines=2)
+                            sp_moan_cap = gr.Textbox(label="喘ぎ専用 Style Caption", lines=2)
                             sp_cap_override = gr.Textbox(
-                                label="ワンショット用キャプション手動上書き（空欄なら通常/喘ぎキャプションを使用）",
+                                label="ワンショット用 Style Caption 手動上書き（空欄なら通常/喘ぎを使用）",
                                 lines=2,
                             )
                             sp_notes = gr.Textbox(label="メモ（キャラ特徴・調整メモ）", lines=2)
@@ -696,7 +741,7 @@ def build_studio_app(
                                     value=_style_choices()[0],
                                 )
                                 sp_apply_note = gr.Checkbox(
-                                    label="note前処理を適用（ワンショット時）",
+                                    label="テキスト前処理を適用（ワンショット時）",
                                     value=True,
                                 )
                             with gr.Row():
@@ -715,21 +760,27 @@ def build_studio_app(
                                     step=0.05,
                                     value=1.0,
                                 )
-                            with gr.Row():
                                 sp_steps = gr.Number(
                                     label="Sampling Steps (0=モデル既定)", value=0, precision=0
                                 )
+                            with gr.Row():
                                 sp_cfg_text = gr.Slider(
                                     label="CFG Text", minimum=1.0, maximum=7.0, step=0.5, value=3.0
                                 )
                                 sp_cfg_cap = gr.Slider(
-                                    label="CFG Caption", minimum=1.0, maximum=12.0, step=0.5, value=3.0
+                                    label="CFG Style", minimum=1.0, maximum=12.0, step=0.5, value=5.0
+                                )
+                                sp_cfg_tag = gr.Slider(
+                                    label="CFG Tag", minimum=1.0, maximum=12.0, step=0.5, value=5.0
                                 )
                                 sp_cfg_spk = gr.Slider(
                                     label="CFG Speaker", minimum=1.0, maximum=9.0, step=0.5, value=5.0
                                 )
+                                sp_cfg_voice = gr.Slider(
+                                    label="CFG Voice", minimum=1.0, maximum=9.0, step=0.5, value=3.0
+                                )
                             with gr.Row():
-                                sp_save_btn = gr.Button("💾 設定プリセットをDriveへ保存", variant="primary")
+                                sp_save_btn = gr.Button("💾 v5設定プリセットをDriveへ保存", variant="primary")
                                 sp_clone_btn = gr.Button("➕ 別名で新規保存", variant="secondary")
                                 sp_delete_btn = gr.Button("🗑️ 削除", variant="stop")
                             sp_msg = gr.Markdown("")
@@ -879,24 +930,29 @@ def build_studio_app(
                     gr.update(),
                     gr.update(),
                     gr.update(),
+                    gr.update(),
+                    gr.update(),
                     f"ℹ️ スタイル **`{style_name}`** には個別の推奨パラメータ定義がありません（現在の詳細設定を維持します）。",
                 )
             apply_note = bool(rec.get("apply_note_transforms", True))
             trunc = float(rec.get("truncation_factor", 0.85))
             dur = float(rec.get("duration_scale", 1.0))
             cfg_t = float(rec.get("cfg_scale_text", 3.0))
-            cfg_c = float(rec.get("cfg_scale_caption", 3.0))
+            cfg_st = float(rec.get("cfg_scale_style", rec.get("cfg_scale_caption", 5.0)))
+            cfg_tag = float(rec.get("cfg_scale_tag", 5.0))
             cfg_s = float(rec.get("cfg_scale_speaker", 5.0))
+            cfg_v = float(rec.get("cfg_scale_voice", 3.0))
             cap_note = ""
             style_cap = str(style_cfg.get("caption_override", "")).strip()
             if style_cap:
-                cap_note = f"\n- スタイル標準キャプション（手動上書きが空欄時に自動適用）: {style_cap}"
+                cap_note = f"\n- スタイル標準 Style Caption（手動上書きが空欄時に自動適用）: {style_cap}"
             summary = (
                 f"✨ スタイル **`{style_name}`** の推奨パラメータを反映しました："
-                f"`Trunc={trunc:.2f}` / `話速=x{dur:.2f}` / `CFG=({cfg_t:.1f}/{cfg_c:.1f}/{cfg_s:.1f})`"
+                f"`Trunc={trunc:.2f}` / `話速=x{dur:.2f}` / "
+                f"`CFG(T:{cfg_t:.1f}/St:{cfg_st:.1f}/Tag:{cfg_tag:.1f}/Sp:{cfg_s:.1f})`"
                 f"{cap_note}"
             )
-            return apply_note, trunc, dur, cfg_t, cfg_c, cfg_s, summary
+            return apply_note, trunc, dur, cfg_t, cfg_st, cfg_tag, cfg_s, cfg_v, summary
 
         os_apply_style_params_btn.click(
             _on_os_apply_style_params,
@@ -907,7 +963,9 @@ def build_studio_app(
                 os_dur_scale,
                 os_cfg_text,
                 os_cfg_cap,
+                os_cfg_tag,
                 os_cfg_spk,
+                os_cfg_voice,
                 os_setting_summary,
             ],
         )
@@ -926,8 +984,11 @@ def build_studio_app(
                     1.0,
                     0,
                     3.0,
-                    3.0,
                     5.0,
+                    5.0,
+                    5.0,
+                    3.0,
+                    "",
                     "",
                 )
             p = preset_manager.get_preset(pid)
@@ -945,8 +1006,11 @@ def build_studio_app(
                 p.duration_scale,
                 p.num_steps,
                 p.cfg_scale_text,
-                p.cfg_scale_caption,
+                5.0,
+                5.0,
                 p.cfg_scale_speaker,
+                3.0,
+                "",
                 "",
             )
 
@@ -964,55 +1028,26 @@ def build_studio_app(
                 os_steps,
                 os_cfg_text,
                 os_cfg_cap,
+                os_cfg_tag,
                 os_cfg_spk,
+                os_cfg_voice,
                 os_cap_override,
+                os_voice_cap_override,
             ],
         )
 
         def _on_os_setting_preset_change(setting_id: str | None):
             if not setting_id:
-                return (
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    _setting_summary_md(None),
-                )
+                return (gr.update(),) * 17 + (_setting_summary_md(None),)
             sp = spm.resolve_preset(setting_id)
             if sp is None:
-                return (
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    gr.update(),
-                    f"⚠️ 設定プリセット `{setting_id}` が見つかりません。",
-                )
+                return (gr.update(),) * 17 + (f"⚠️ 設定プリセット `{setting_id}` が見つかりません。",)
 
             valid_voice_ids = {v for _, v in _preset_choices()}
             voice_val = (
                 sp.voice_preset_id
                 if (sp.voice_preset_id and sp.voice_preset_id in valid_voice_ids)
-                else None
+                else ""
             )
             preview = (
                 str(preset_manager.get_preview_clip(voice_val))
@@ -1031,9 +1066,12 @@ def build_studio_app(
                 sp.duration_scale,
                 sp.num_steps,
                 sp.cfg_scale_text,
-                sp.cfg_scale_caption,
+                sp.cfg_scale_style,
+                sp.cfg_scale_tag,
                 sp.cfg_scale_speaker,
+                sp.cfg_scale_voice,
                 sp.caption_override,
+                sp.voice_caption,
                 sp.display_name,
                 sp.notes,
                 _setting_summary_md(sp),
@@ -1053,8 +1091,11 @@ def build_studio_app(
                 os_steps,
                 os_cfg_text,
                 os_cfg_cap,
+                os_cfg_tag,
                 os_cfg_spk,
+                os_cfg_voice,
                 os_cap_override,
+                os_voice_cap_override,
                 os_save_name,
                 os_save_notes,
                 os_setting_summary,
@@ -1072,15 +1113,18 @@ def build_studio_app(
             dur_scale: float,
             steps: float,
             cfg_t: float,
-            cfg_c: float,
+            cfg_st: float,
+            cfg_tag: float,
             cfg_s: float,
+            cfg_v: float,
             cap_over: str,
+            voice_cap_over: str = "",
             setting_id: str | None = None,
         ):
             try:
                 res = run_oneshot(
                     text=text,
-                    preset_id=pid,
+                    preset_id=pid or None,
                     style_name=style,
                     export_format=fmt,
                     engine=engine,
@@ -1093,19 +1137,28 @@ def build_studio_app(
                     duration_scale=float(dur_scale),
                     num_steps=int(steps) if int(steps) > 0 else None,
                     cfg_scale_text=float(cfg_t),
-                    cfg_scale_caption=float(cfg_c),
+                    cfg_scale_style=float(cfg_st),
+                    cfg_scale_tag=float(cfg_tag),
                     cfg_scale_speaker=float(cfg_s),
-                    caption_override=cap_over or "",
+                    cfg_scale_voice=float(cfg_v),
+                    style_caption_override=cap_over or "",
+                    voice_caption_override=voice_cap_over or "",
                     setting_preset_id=setting_id or None,
                     setting_preset_manager=spm,
                 )
                 warn_txt = (
                     "\n- ⚠️ " + "\n- ⚠️ ".join(res.warnings) if res.warnings else ""
                 )
+                voice_line = (
+                    f"\n- **Voice Caption**: {res.effective_voice_caption}"
+                    if res.effective_voice_caption
+                    else ""
+                )
                 info = (
                     f"### ✅ 生成完了（{res.duration_sec:.2f}秒 / 処理 {res.elapsed_sec:.2f}秒）\n"
                     f"- **合成テキスト**: `{res.synthesis_text}`\n"
-                    f"- **適用キャプション**: {res.effective_caption or '(なし)'}\n"
+                    f"- **Style Caption**: {res.effective_style_caption or '(なし)'}"
+                    f"{voice_line}\n"
                     f"- **Seed**: `{res.used_seed}` ｜ **話速**: `x{float(dur_scale):.2f}`\n"
                     f"- **Drive保存パス**: `{res.audio_path}`"
                     f"{warn_txt}"
@@ -1128,8 +1181,11 @@ def build_studio_app(
                 os_steps,
                 os_cfg_text,
                 os_cfg_cap,
+                os_cfg_tag,
                 os_cfg_spk,
+                os_cfg_voice,
                 os_cap_override,
+                os_voice_cap_override,
                 os_setting_preset,
             ],
             outputs=[os_out_audio, os_download, os_info],
@@ -1146,9 +1202,12 @@ def build_studio_app(
             dur_scale: float,
             steps: float,
             cfg_t: float,
-            cfg_c: float,
+            cfg_st: float,
+            cfg_tag: float,
             cfg_s: float,
+            cfg_v: float,
             cap_over: str,
+            voice_cap_over: str,
             active_setting_id: str | None,
         ):
             try:
@@ -1165,7 +1224,7 @@ def build_studio_app(
                 if (
                     caption_source is None
                     and active_sp is not None
-                    and active_sp.voice_preset_id == voice_pid
+                    and active_sp.voice_preset_id == (voice_pid or None)
                 ):
                     caption_source = active_sp
 
@@ -1194,9 +1253,10 @@ def build_studio_app(
 
                 saved, created = spm.upsert_preset(
                     display_name=clean_name,
-                    voice_preset_id=voice_pid,
+                    voice_preset_id=voice_pid or None,
                     style_name=style,
                     apply_note_transforms=bool(apply_note),
+                    voice_caption=(voice_cap_over or "").strip(),
                     normal_caption=normal_cap,
                     moaning_caption=moaning_cap,
                     caption_override=clean_override,
@@ -1205,7 +1265,10 @@ def build_studio_app(
                     duration_scale=float(dur_scale),
                     num_steps=max(0, int(steps or 0)),
                     cfg_scale_text=float(cfg_t),
-                    cfg_scale_caption=float(cfg_c),
+                    cfg_scale_caption=float(cfg_st),
+                    cfg_scale_voice=float(cfg_v),
+                    cfg_scale_style=float(cfg_st),
+                    cfg_scale_tag=float(cfg_tag),
                     cfg_scale_speaker=float(cfg_s),
                     notes=(save_notes or "").strip(),
                     setting_id=existing.setting_id if existing is not None else None,
@@ -1218,7 +1281,7 @@ def build_studio_app(
                 uni_choices = _unified_choices()
                 return (
                     _header_md(),
-                    f"✅ 設定プリセット **`{saved.display_name}`** を{action_label}しました（`{saved.setting_id}.json`）。",
+                    f"✅ v5設定プリセット **`{saved.display_name}`** を{action_label}しました（`engines/v5/setting_presets/{saved.setting_id}.json`）。",
                     gr.update(choices=os_choices, value=saved.setting_id),
                     _setting_summary_md(saved),
                     gr.update(choices=uni_choices),
@@ -1252,8 +1315,11 @@ def build_studio_app(
                 os_steps,
                 os_cfg_text,
                 os_cfg_cap,
+                os_cfg_tag,
                 os_cfg_spk,
+                os_cfg_voice,
                 os_cap_override,
+                os_voice_cap_override,
                 os_setting_preset,
             ],
             outputs=[
@@ -1603,6 +1669,7 @@ def build_studio_app(
                     "",
                     base_id,
                     str(clip) if clip else None,
+                    "",
                     base_p.normal_caption if base_p else DEFAULT_NORMAL_CAPTION,
                     base_p.moaning_caption if base_p else DEFAULT_MOANING_CAPTION,
                     "",
@@ -1614,12 +1681,14 @@ def build_studio_app(
                     base_p.duration_scale if base_p else 1.0,
                     base_p.num_steps if base_p else 0,
                     base_p.cfg_scale_text if base_p else 3.0,
-                    base_p.cfg_scale_caption if base_p else 3.0,
+                    5.0,
+                    5.0,
                     base_p.cfg_scale_speaker if base_p else 5.0,
+                    3.0,
                 )
             sp = spm.resolve_preset(setting_id)
             if sp is None:
-                return (gr.update(),) * 16
+                return (gr.update(),) * 19
             valid_voice_ids = {v for _, v in _preset_choices()}
             voice_val = (
                 sp.voice_preset_id
@@ -1632,6 +1701,7 @@ def build_studio_app(
                 sp.display_name,
                 voice_val,
                 str(clip) if clip else None,
+                sp.voice_caption,
                 sp.normal_caption,
                 sp.moaning_caption,
                 sp.caption_override,
@@ -1643,8 +1713,10 @@ def build_studio_app(
                 sp.duration_scale,
                 sp.num_steps,
                 sp.cfg_scale_text,
-                sp.cfg_scale_caption,
+                sp.cfg_scale_style,
+                sp.cfg_scale_tag,
                 sp.cfg_scale_speaker,
+                sp.cfg_scale_voice,
             )
 
         sp_select.change(
@@ -1654,6 +1726,7 @@ def build_studio_app(
                 sp_display_name,
                 sp_voice_preset,
                 sp_preview,
+                sp_voice_cap,
                 sp_normal_cap,
                 sp_moan_cap,
                 sp_cap_override,
@@ -1666,7 +1739,9 @@ def build_studio_app(
                 sp_steps,
                 sp_cfg_text,
                 sp_cfg_cap,
+                sp_cfg_tag,
                 sp_cfg_spk,
+                sp_cfg_voice,
             ],
         )
 
@@ -1738,6 +1813,7 @@ def build_studio_app(
             selected_id: str | None,
             display_name: str,
             voice_pid: str | None,
+            voice_cap: str,
             normal_cap: str,
             moan_cap: str,
             cap_over: str,
@@ -1749,8 +1825,10 @@ def build_studio_app(
             dur_scale: float,
             steps: float,
             cfg_t: float,
-            cfg_c: float,
+            cfg_st: float,
+            cfg_tag: float,
             cfg_s: float,
+            cfg_v: float,
             *,
             force_new: bool,
         ):
@@ -1760,6 +1838,7 @@ def build_studio_app(
                     voice_preset_id=voice_pid or None,
                     style_name=style,
                     apply_note_transforms=bool(apply_note),
+                    voice_caption=voice_cap or "",
                     normal_caption=normal_cap,
                     moaning_caption=moan_cap,
                     caption_override=cap_over or "",
@@ -1768,7 +1847,10 @@ def build_studio_app(
                     duration_scale=float(dur_scale),
                     num_steps=max(0, int(steps or 0)),
                     cfg_scale_text=float(cfg_t),
-                    cfg_scale_caption=float(cfg_c),
+                    cfg_scale_caption=float(cfg_st),
+                    cfg_scale_voice=float(cfg_v),
+                    cfg_scale_style=float(cfg_st),
+                    cfg_scale_tag=float(cfg_tag),
                     cfg_scale_speaker=float(cfg_s),
                     notes=notes or "",
                     setting_id=None if force_new else (selected_id or None),
@@ -1781,7 +1863,7 @@ def build_studio_app(
                 uni_choices = _unified_choices()
                 return (
                     _header_md(),
-                    f"✅ 設定プリセット **`{saved.display_name}`** を{label}しました（`{saved.setting_id}.json`）。",
+                    f"✅ v5設定プリセット **`{saved.display_name}`** を{label}しました（`engines/v5/setting_presets/{saved.setting_id}.json`）。",
                     gr.update(choices=sp_choices, value=saved.setting_id),
                     gr.update(choices=os_choices),
                     gr.update(choices=uni_choices),
@@ -1803,6 +1885,7 @@ def build_studio_app(
             selected_id: str | None,
             display_name: str,
             voice_pid: str | None,
+            voice_cap: str,
             normal_cap: str,
             moan_cap: str,
             cap_over: str,
@@ -1814,13 +1897,16 @@ def build_studio_app(
             dur_scale: float,
             steps: float,
             cfg_t: float,
-            cfg_c: float,
+            cfg_st: float,
+            cfg_tag: float,
             cfg_s: float,
+            cfg_v: float,
         ):
             return _save_sp_impl(
                 selected_id,
                 display_name,
                 voice_pid,
+                voice_cap,
                 normal_cap,
                 moan_cap,
                 cap_over,
@@ -1832,8 +1918,10 @@ def build_studio_app(
                 dur_scale,
                 steps,
                 cfg_t,
-                cfg_c,
+                cfg_st,
+                cfg_tag,
                 cfg_s,
+                cfg_v,
                 force_new=False,
             )
 
@@ -1841,6 +1929,7 @@ def build_studio_app(
             selected_id: str | None,
             display_name: str,
             voice_pid: str | None,
+            voice_cap: str,
             normal_cap: str,
             moan_cap: str,
             cap_over: str,
@@ -1852,13 +1941,16 @@ def build_studio_app(
             dur_scale: float,
             steps: float,
             cfg_t: float,
-            cfg_c: float,
+            cfg_st: float,
+            cfg_tag: float,
             cfg_s: float,
+            cfg_v: float,
         ):
             return _save_sp_impl(
                 selected_id,
                 display_name,
                 voice_pid,
+                voice_cap,
                 normal_cap,
                 moan_cap,
                 cap_over,
@@ -1870,8 +1962,10 @@ def build_studio_app(
                 dur_scale,
                 steps,
                 cfg_t,
-                cfg_c,
+                cfg_st,
+                cfg_tag,
                 cfg_s,
+                cfg_v,
                 force_new=True,
             )
 
@@ -1879,6 +1973,7 @@ def build_studio_app(
             sp_select,
             sp_display_name,
             sp_voice_preset,
+            sp_voice_cap,
             sp_normal_cap,
             sp_moan_cap,
             sp_cap_override,
@@ -1891,7 +1986,9 @@ def build_studio_app(
             sp_steps,
             sp_cfg_text,
             sp_cfg_cap,
+            sp_cfg_tag,
             sp_cfg_spk,
+            sp_cfg_voice,
         ]
         sp_sync_outputs = [
             header_md,
@@ -1905,6 +2002,81 @@ def build_studio_app(
 
         sp_save_btn.click(_on_sp_save, inputs=sp_form_inputs, outputs=sp_sync_outputs)
         sp_clone_btn.click(_on_sp_clone, inputs=sp_form_inputs, outputs=sp_sync_outputs)
+
+        def _on_import_v4_one(legacy_id: str | None):
+            if not legacy_id:
+                return (
+                    gr.update(),
+                    "⚠️ インポート元の v4 設定プリセットを選択してください。",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+            legacy_list = SettingPresetManager.list_legacy_presets(layout.legacy_v4_setting_presets)
+            target = next((p for p in legacy_list if p.setting_id == legacy_id), None)
+            if target is None:
+                return (
+                    gr.update(),
+                    f"⚠️ v4 設定プリセット `{legacy_id}` が見つかりません。",
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                    gr.update(),
+                )
+            saved, created = spm.import_from_legacy(target, overwrite_same_name=False)
+            sp_choices = _sp_manage_choices()
+            os_choices = _os_setting_choices()
+            uni_choices = _unified_choices()
+            return (
+                _header_md(),
+                f"✅ v4 プリセット **`{target.display_name}`** を v5 用へ取り込みました（`{saved.setting_id}.json`）。",
+                gr.update(choices=sp_choices, value=saved.setting_id),
+                gr.update(choices=os_choices),
+                gr.update(choices=uni_choices),
+                gr.update(choices=uni_choices),
+                gr.update(choices=uni_choices),
+            )
+
+        def _on_import_v4_all():
+            imported, skipped = spm.import_all_from_legacy(
+                layout.legacy_v4_setting_presets, overwrite_same_name=False
+            )
+            sp_choices = _sp_manage_choices()
+            os_choices = _os_setting_choices()
+            uni_choices = _unified_choices()
+            if not imported and not skipped:
+                msg = "ℹ️ `Drive/setting_presets/` にインポート可能な v4 設定プリセットはありません。"
+            else:
+                msg = (
+                    f"✅ v4 一括取込完了：新規取り込み **{len(imported)}件** / 同名スキップ **{len(skipped)}件**"
+                )
+            next_val = imported[0].setting_id if imported else _default_sp_manage_id()
+            return (
+                _header_md(),
+                msg,
+                gr.update(choices=sp_choices, value=next_val),
+                gr.update(choices=os_choices),
+                gr.update(choices=uni_choices),
+                gr.update(choices=uni_choices),
+                gr.update(choices=uni_choices),
+            )
+
+        v4_import_outputs = [
+            header_md,
+            sp_v4_import_msg,
+            sp_select,
+            os_setting_preset,
+            nb_default_speaker,
+            nb_narrator_speaker,
+            nb_map_preset,
+        ]
+        sp_v4_import_one_btn.click(
+            _on_import_v4_one, inputs=[sp_v4_select], outputs=v4_import_outputs
+        )
+        sp_v4_import_all_btn.click(_on_import_v4_all, outputs=v4_import_outputs)
 
         def _on_sp_delete(selected_id: str | None):
             if not selected_id:
@@ -2073,13 +2245,14 @@ def build_studio_app(
                     audio_files=files or [],
                 )
                 choices = _preset_choices()
+                os_v_choices = _os_voice_choices()
                 sp_v_choices = _sp_voice_choices()
                 uni_choices = _unified_choices()
                 return (
                     _header_md(),
                     f"✅ 新規ベース音声プリセット `{created.display_name}` を追加しました。",
                     gr.update(choices=choices, value=created.preset_id),
-                    gr.update(choices=choices, value=created.preset_id),
+                    gr.update(choices=os_v_choices, value=created.preset_id),
                     gr.update(choices=sp_v_choices),
                     gr.update(choices=uni_choices),
                     gr.update(choices=uni_choices),
@@ -2178,6 +2351,7 @@ def build_studio_app(
                 sp_display_name,
                 sp_voice_preset,
                 sp_preview,
+                sp_voice_cap,
                 sp_normal_cap,
                 sp_moan_cap,
                 sp_cap_override,
@@ -2190,7 +2364,9 @@ def build_studio_app(
                 sp_steps,
                 sp_cfg_text,
                 sp_cfg_cap,
+                sp_cfg_tag,
                 sp_cfg_spk,
+                sp_cfg_voice,
             ],
         )
         demo.load(
@@ -2214,7 +2390,8 @@ def build_studio_app(
             preset_manager.reload()
             spm.reload()
             voice_choices = _preset_choices()
-            first_voice_id = voice_choices[0][1] if voice_choices else None
+            os_v_choices = _os_voice_choices()
+            first_voice_id = voice_choices[0][1] if voice_choices else ""
             preview_clip = (
                 str(preset_manager.get_preview_clip(first_voice_id))
                 if first_voice_id and preset_manager.get_preview_clip(first_voice_id)
@@ -2225,18 +2402,20 @@ def build_studio_app(
             sp_v_choices = _sp_voice_choices()
             uni_choices = _unified_choices()
             first_uni = uni_choices[0][1] if uni_choices else None
+            v4_choices = _legacy_v4_choices()
             return (
                 _header_md(),
                 gr.update(choices=os_sp_choices, value=""),
                 _setting_summary_md(None),
-                gr.update(choices=voice_choices, value=first_voice_id),
+                gr.update(choices=os_v_choices, value=first_voice_id),
                 preview_clip,
                 gr.update(choices=uni_choices, value=first_uni),
                 gr.update(choices=uni_choices, value=first_uni),
                 gr.update(choices=uni_choices, value=first_uni),
                 gr.update(choices=sp_m_choices, value=_default_sp_manage_id()),
-                gr.update(choices=sp_v_choices, value=first_voice_id or ""),
-                gr.update(choices=voice_choices, value=first_voice_id),
+                gr.update(choices=sp_v_choices, value=first_voice_id),
+                gr.update(choices=voice_choices, value=first_voice_id or None),
+                gr.update(choices=v4_choices, value=v4_choices[0][1] if v4_choices else None),
             )
 
         reload_outputs = [
@@ -2251,6 +2430,7 @@ def build_studio_app(
             sp_select,
             sp_voice_preset,
             pm_select,
+            sp_v4_select,
         ]
         os_reload_presets_btn.click(_on_reload_presets, outputs=reload_outputs)
         sp_reload_btn.click(_on_reload_presets, outputs=reload_outputs)
@@ -2264,6 +2444,9 @@ def build_allowed_paths(layout: DriveLayout, raw_drive_root: str | Path | None =
         layout.root,
         layout.presets,
         layout.setting_presets,
+        layout.legacy_v4_setting_presets,
+        layout.engines_root,
+        layout.engine_dir,
         layout.outputs,
         layout.projects,
     ]
@@ -2272,6 +2455,7 @@ def build_allowed_paths(layout: DriveLayout, raw_drive_root: str | Path | None =
         candidates.append(raw_p)
         candidates.append(raw_p / "presets")
         candidates.append(raw_p / "setting_presets")
+        candidates.append(raw_p / "engines")
         candidates.append(raw_p / "outputs")
 
     seen: set[str] = set()

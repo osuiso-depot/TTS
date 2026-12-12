@@ -12,10 +12,10 @@ import numpy as np
 from gradio_client import Client
 
 from irodori_studio.audio_io import DEFAULT_SAMPLE_RATE, write_wav_float32
-from irodori_studio.drive_storage import ensure_layout
+from irodori_studio.drive_storage import DriveLayout, ensure_layout
 from irodori_studio.gpu_profile import GPUInfo, resolve_profile_choice, select_recommended_profile
 from irodori_studio.preset_manager import PresetManager
-from irodori_studio.tts_engine import MockTTSEngine
+from irodori_studio.tts_engine import MockTTSEngine, SynthesizeParams
 from irodori_studio.ui.gradio_app import build_allowed_paths, build_studio_app
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -31,30 +31,64 @@ def test_gpu_auto_selection_matrix() -> None:
     for high_gpu in (l4, a100, h100):
         prof = select_recommended_profile(high_gpu)
         assert prof.preset_key == "quality"
-        assert prof.hf_checkpoint == "Aratako/Irodori-TTS-v4-Large"
+        assert prof.hf_checkpoint == "Aratako/Irodori-TTS-v5-Small"
         assert prof.model_precision == "bf16"
+        assert prof.default_steps == 40
         assert prof.warnings == ()
 
     t4_prof = select_recommended_profile(t4)
-    assert t4_prof.preset_key == "balanced"
-    assert t4_prof.hf_checkpoint == "Aratako/Irodori-TTS-v4.1-Small"
+    assert t4_prof.preset_key == "quality"
+    assert t4_prof.hf_checkpoint == "Aratako/Irodori-TTS-v5-Small"
     assert t4_prof.model_precision == "fp32"
 
     # Explicit fast MeanFlow override on T4
     t4_fast = resolve_profile_choice("fast", t4)
-    assert t4_fast.hf_checkpoint == "Aratako/Irodori-TTS-v4.1-Small-MF"
+    assert t4_fast.hf_checkpoint == "Aratako/Irodori-TTS-v5-Small-MF"
     assert t4_fast.is_meanflow is True
     assert t4_fast.default_steps == 4
     assert t4_fast.model_precision == "fp32"
 
-    # Explicit large_int8 override
-    t4_int8 = resolve_profile_choice("large_int8", t4)
-    assert t4_int8.hf_checkpoint == "Aratako/Irodori-TTS-v4-Large-Quantized/int8-weight-only"
+    # Explicit quantized_int8 and legacy alias large_int8 / balanced
+    t4_int8 = resolve_profile_choice("quantized_int8", t4)
+    assert t4_int8.hf_checkpoint == "Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only"
+    assert resolve_profile_choice("large_int8", t4).hf_checkpoint == t4_int8.hf_checkpoint
+    assert resolve_profile_choice("balanced", t4).hf_checkpoint == "Aratako/Irodori-TTS-v5-Small"
+
+    # FP8 on T4 emits warning
+    t4_fp8 = resolve_profile_choice("quantized_fp8", t4)
+    assert t4_fp8.hf_checkpoint == "Aratako/Irodori-TTS-v5-Small-Quantized/float8-weight-only"
+    assert len(t4_fp8.warnings) >= 1
 
     # CPU warning
     cpu_prof = select_recommended_profile(cpu)
     assert cpu_prof.model_device == "cpu"
     assert len(cpu_prof.warnings) >= 1
+
+
+def test_drive_layout_generation_isolation_and_shared_presets(tmp_path: Path) -> None:
+    """v4 and v5 share presets/config/projects/outputs while isolating setting_presets & tar snapshots."""
+    root = tmp_path / "IrodoriTTS"
+    v4_layout = DriveLayout.from_root(root, engine_gen="v4")
+    v5_layout = DriveLayout.from_root(root, engine_gen="v5")
+
+    assert v4_layout.presets == v5_layout.presets
+    assert v4_layout.config == v5_layout.config
+    assert v4_layout.projects == v5_layout.projects
+    assert v4_layout.outputs == v5_layout.outputs
+
+    assert v4_layout.setting_presets != v5_layout.setting_presets
+    assert v5_layout.legacy_v4_setting_presets == v4_layout.setting_presets
+    assert v4_layout.hf_snapshot_path.name == "hf_models_cache.tar"
+    assert v5_layout.hf_snapshot_path.name == "hf_models_v5.tar"
+    assert v4_layout.env_snapshot_path("abc123").name == "irodori_env_cu128_abc123.tar"
+    assert v5_layout.env_snapshot_path("abc123").name == "irodori_env_v5_cu128_abc123.tar"
+
+    # Voice caption mutual exclusion with reference audio in SynthesizeParams
+    p = SynthesizeParams(text="テスト", voice_caption="女性の声", style_caption="明るく")
+    assert p.resolved_voice_caption(has_ref=True) is None
+    assert p.resolved_voice_caption(has_ref=False) == "女性の声"
+    assert p.resolved_voice_caption(has_ref=False, is_meanflow=True) is None
+    assert p.resolved_style_caption() == "明るく"
 
 
 def test_gradio_ui_builds_cleanly(tmp_path: Path) -> None:
@@ -129,8 +163,12 @@ def test_gradio_external_drive_preset_switch_and_oneshot() -> None:
                 1.0,
                 0,
                 3.0,
-                3.0,
                 5.0,
+                5.0,
+                5.0,
+                3.0,
+                "",
+                "",
                 "",
                 api_name="/_on_os_generate",
             )
@@ -157,18 +195,20 @@ def test_colab_notebook_json_and_python_syntax() -> None:
         compile(src, f"{nb_path.name}#cell{idx}", "exec")
 
 
-def test_colab_notebook_pins_upstream_v4_and_guards_gpu() -> None:
-    """Regression test: notebook must pin Aratako/Irodori-TTS to v4, guard expected GPU, and preserve failure logs."""
+def test_colab_notebook_v5_branch_isolated_snapshots_and_gpu_guard() -> None:
+    """Regression test: v5 notebook uses main upstream, v5 studio branch, isolated tar snapshots, and GPU guard."""
     nb_path = REPO_ROOT / "colab" / "Irodori_TTS_Colab_Studio.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
     main_src = "".join(code_cells[0]["source"])
 
-    # Upstream main switched to v5-only (breaking v4/v4.1 checkpoints); must stay pinned to tag v4
     normalized_src = " ".join(main_src.split())
-    assert 'IRODORI_TTS_REF = "v4"' in normalized_src
-    assert '"--branch", IRODORI_TTS_REF' in normalized_src
-    assert '"tag", IRODORI_TTS_REF' in normalized_src
+    assert 'ENGINE_GEN = "v5"' in normalized_src
+    assert 'IRODORI_TTS_REF = "main"' in normalized_src
+    assert 'STUDIO_REPO_BRANCH = "v5"' in normalized_src
+    assert 'f"irodori_env_{ENGINE_GEN}_cu128_{lock_hash}.tar"' in normalized_src
+    assert 'f"hf_models_{ENGINE_GEN}.tar"' in normalized_src
+    assert "from irodori_tts.audio_io import load_audio" in main_src
 
     # Must allow early abort when Colab assigns an unexpected GPU (e.g. T4 instead of A100)
     assert "EXPECTED_GPU" in main_src
